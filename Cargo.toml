@@ -1,8 +1,8 @@
 [package]
 name = "pdf-fonts-detector"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2021"
-description = "Detect every font used in a PDF, verify installed system fonts on Windows/Linux, download or extract missing fonts, and install them in one click."
+description = "Detect every font across multiple PDFs, verify installed system fonts on Windows/Linux, download free fonts, extract or merge embedded subsets, and install them in one click."
 license = "MIT"
 build = "build.rs"
 
@@ -11,6 +11,7 @@ eframe = "0.31"
 egui = "0.31"
 lopdf = "0.35"
 ttf-parser = "0.25"
+write-fonts = "0.56"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "gzip"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

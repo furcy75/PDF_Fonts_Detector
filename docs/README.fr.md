@@ -58,7 +58,10 @@ Glissez-déposez un ou plusieurs fichiers PDF dans la fenêtre : l'application i
 - **Analyse PDF approfondie** : pages, `/Resources` hérités, `Type0/CIDFont`, `Form XObjects`, nettoyage des préfixes de sous-ensembles (`ABCDEF+Roboto-Bold` → `Roboto Bold`) et alias PostScript (`ArialMT`, `TimesNewRomanPSMT`, `Calibri,BoldItalic`).
 - **Vérification locale précise** : lecture des tables OpenType/TrueType (`ttf-parser`) sur **Windows** (dossiers Fonts + registre) et **Linux** (`fc-list` + dossiers système et utilisateur).
 - **Téléchargement gratuit sans clé API** : **Google Fonts** (archives officielles `.ttf` + fallback CSS2), **Font Squirrel** et miroirs open-source (Liberation, DejaVu, Cascadia).
-- **Extraction des polices complètes du PDF** : vérifie le nombre de glyphes et la couverture alphabétique ; active **« Extraire du PDF »** uniquement si la police intégrée est complète.
+- **Vue agrégée multi-PDF (`GlobalFontRegistry`)** : regroupe et dédoublonne les polices à travers tous les PDF chargés (avec ajout incrémental `+ Ajouter PDF…` et suivi `3/5 PDF`).
+- **Extraction complète, partielle (`_subset.ttf`) et fusion TrueType (Fontations)** : extrait même les sous-ensembles partiels avec taux de couverture Unicode, et fusionne automatiquement les subsets TrueType complémentaires issus de plusieurs PDF (`glyf`, `loca`, `hmtx`, `cmap` y compris les glyphes composites via `write-fonts` / `read-fonts`).
+- **Coffre persistant de subsets (`SubsetVault`)** : conserve automatiquement les subsets rencontrés d'une session à l'autre pour enrichir les prochaines fusions multi-PDF.
+- **Recherche Web systématique** : bouton **`Web…`** toujours affiché à côté des extractions partielles/fusionnées pour retrouver facilement la version officielle complète.
 - **Installation sans droits administrateur** : `%LOCALAPPDATA%\Microsoft\Windows\Fonts` + registre `HKCU` + `WM_FONTCHANGE` sur Windows ; `~/.local/share/fonts/PDF_Fonts_Detector` + `fc-cache -f` sur Linux.
 - **15 langues intégrées** : détection automatique de la langue système + changement en direct (`EN, FR, ES, DE, IT, PT, NL, PL, SV, DA, CS, RO, TR, RU, UK`).
 

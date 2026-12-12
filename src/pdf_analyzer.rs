@@ -1,23 +1,31 @@
-//! Analyse PDF native (lopdf + ttf-parser) : détection des polices, vérification de complétude et extraction.
+//! Analyse PDF agrégée multi-PDF (`GlobalFontRegistry`) + extraction complète, partielle et fusionnée.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use lopdf::{Dictionary, Document, Object, ObjectId};
 use ttf_parser::Face;
 
-use crate::models::{FontActionResult, InstallStatus, PdfAnalysisResult, PdfFontInfo};
+use crate::font_merger::merge_truetype_subsets;
+use crate::models::{
+    AggregatedFont, EmbeddedFontCandidate, ExtractionMode, FontActionResult, GlobalFontRegistry,
+    InstallStatus, UnicodeCoverage,
+};
 use crate::normalizer::{normalize_key, normalize_style_key, parse_pdf_font_name, sanitize_filename};
+use crate::subset_vault::{hash_stream_bytes, SubsetVault};
 
 /// Limite de sécurité lors de la décompression d'un flux de police (32 Mo).
 const MAX_FONT_STREAM_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
-struct EmbeddedStreamInfo {
+struct InspectedStream {
     stream_id: ObjectId,
     extension: String,
     is_complete: bool,
     glyph_count: u16,
+    coverage: UnicodeCoverage,
+    stream_hash: String,
+    raw_bytes: Vec<u8>,
 }
 
 fn resolve_dict<'a>(doc: &'a Document, obj: &'a Object) -> Option<&'a Dictionary> {
@@ -45,43 +53,55 @@ fn read_stream_bytes(doc: &Document, id: ObjectId) -> Option<Vec<u8>> {
     }
 }
 
-/// Vérifie via `ttf-parser` si un flux TTF/OTF embarqué représente une police complète.
-fn inspect_ttf_completeness(bytes: &[u8], has_subset_prefix: bool) -> (bool, u16) {
-    let Ok(face) = Face::parse(bytes, 0) else {
-        return (false, 0);
-    };
+/// Analyse un flux binaire TrueType/OpenType via `ttf-parser` :
+/// conserve TOUJOURS le flux (même subset !) et calcule sa couverture Unicode complète.
+fn inspect_font_stream_coverage(bytes: &[u8], has_subset_prefix: bool) -> Option<(bool, u16, UnicodeCoverage)> {
+    let face = Face::parse(bytes, 0).ok()?;
     let glyph_count = face.number_of_glyphs();
-    if has_subset_prefix {
-        // Selon ISO 32000-1 §9.6.4, le préfixe ABCDEF+ identifie explicitement un sous-ensemble
-        return (false, glyph_count);
-    }
+    let mut codepoints = BTreeSet::new();
 
-    let mut ascii_letters_present = 0usize;
-    for ch in ('A'..='Z').chain('a'..='z') {
-        if face.glyph_index(ch).is_some() {
-            ascii_letters_present += 1;
+    if let Some(cmap) = face.tables().cmap {
+        for subtable in cmap.subtables {
+            if subtable.is_unicode() {
+                subtable.codepoints(|cp| {
+                    if let Some(gid) = subtable.glyph_index(cp) {
+                        if gid.0 != 0 {
+                            codepoints.insert(cp);
+                        }
+                    }
+                });
+            }
+        }
+    } else {
+        // Fallback ASCII si cmap non-standard
+        for ch in (' '..='~') {
+            if face.glyph_index(ch).is_some() {
+                codepoints.insert(ch as u32);
+            }
         }
     }
 
-    // Une police latine complète couvre quasi-intégralement A-Z et a-z (>= 50/52) et >= 85 glyphes ;
-    // une police symbolique/non-latine non-subset possède généralement >= 180 glyphes.
-    let is_complete = (ascii_letters_present >= 50 && glyph_count >= 85) || glyph_count >= 180;
-    (is_complete, glyph_count)
+    let coverage = UnicodeCoverage::from_codepoints(codepoints);
+    let is_complete = if has_subset_prefix {
+        false
+    } else {
+        coverage.is_complete_alphabet() || glyph_count >= 180
+    };
+
+    Some((is_complete, glyph_count, coverage))
 }
 
-/// Recherche le `/FontDescriptor` (directement ou via `/DescendantFonts` pour Type0)
-/// et inspecte `/FontFile`, `/FontFile2`, `/FontFile3`.
+/// Inspecte `/FontDescriptor` (directement ou via `/DescendantFonts` pour Type0)
+/// et retourne `(has_embedded_stream, Option<InspectedStream>)` SANS rejeter les subsets.
 fn inspect_font_descriptor(
     doc: &Document,
     font_dict: &Dictionary,
     has_subset_prefix: bool,
-    cache: &mut HashMap<ObjectId, (bool, Option<EmbeddedStreamInfo>)>,
-) -> (bool, Option<EmbeddedStreamInfo>) {
-    // Trouver le FontDescriptor
+    cache: &mut HashMap<ObjectId, (bool, Option<InspectedStream>)>,
+) -> (bool, Option<InspectedStream>) {
     let descriptor_obj = if let Ok(fd) = font_dict.get(b"FontDescriptor") {
         Some(fd)
     } else if let Ok(desc_arr) = font_dict.get(b"DescendantFonts") {
-        // Police Type0 / CIDFont : le FontDescriptor se trouve dans le premier DescendantFont
         let arr = match desc_arr {
             Object::Array(a) => Some(a),
             Object::Reference(id) => doc.get_object(*id).ok().and_then(|o| o.as_array().ok()),
@@ -101,7 +121,6 @@ fn inspect_font_descriptor(
         return (false, None);
     };
 
-    // Vérifier FontFile2 (TrueType), FontFile3 (OpenType/CFF), FontFile (Type1)
     let candidates: [(&[u8], &str); 3] = [
         (b"FontFile2", "ttf"),
         (b"FontFile3", "otf"),
@@ -119,7 +138,6 @@ fn inspect_font_descriptor(
 
             let result = if default_ext == "ttf" || default_ext == "otf" {
                 if let Some(bytes) = read_stream_bytes(doc, stream_id) {
-                    // Déterminer l'extension réelle à partir de la signature binaire
                     let ext = if bytes.starts_with(b"OTTO") {
                         "otf".to_string()
                     } else if bytes.starts_with(&[0x00, 0x01, 0x00, 0x00])
@@ -130,17 +148,25 @@ fn inspect_font_descriptor(
                         default_ext.to_string()
                     };
 
-                    let (is_complete, glyph_count) =
-                        inspect_ttf_completeness(&bytes, has_subset_prefix);
-                    (
-                        true,
-                        Some(EmbeddedStreamInfo {
-                            stream_id,
-                            extension: ext,
-                            is_complete,
-                            glyph_count,
-                        }),
-                    )
+                    if let Some((is_complete, glyph_count, coverage)) =
+                        inspect_font_stream_coverage(&bytes, has_subset_prefix)
+                    {
+                        let stream_hash = hash_stream_bytes(&bytes);
+                        (
+                            true,
+                            Some(InspectedStream {
+                                stream_id,
+                                extension: ext,
+                                is_complete,
+                                glyph_count,
+                                coverage,
+                                stream_hash,
+                                raw_bytes: bytes,
+                            }),
+                        )
+                    } else {
+                        (true, None)
+                    }
                 } else {
                     (true, None)
                 }
@@ -163,7 +189,6 @@ fn collect_fonts_from_resources(
     visited_xobjects: &mut HashSet<ObjectId>,
     out_font_dicts: &mut Vec<(Option<ObjectId>, Dictionary)>,
 ) {
-    // 1. Entrées /Font directes
     if let Ok(fonts_obj) = resources.get(b"Font") {
         if let Some(fonts_dict) = resolve_dict(doc, fonts_obj) {
             for (_font_key, font_val) in fonts_dict.iter() {
@@ -175,7 +200,6 @@ fn collect_fonts_from_resources(
         }
     }
 
-    // 2. Form XObjects imbriqués qui déclarent leurs propres /Resources
     if let Ok(xobj_entry) = resources.get(b"XObject") {
         if let Some(xobjs_dict) = resolve_dict(doc, xobj_entry) {
             for (_name, xobj_val) in xobjs_dict.iter() {
@@ -209,47 +233,65 @@ fn collect_fonts_from_resources(
     }
 }
 
-/// Analyse un ou plusieurs fichiers PDF et retourne la liste dédupliquée des polices.
-pub fn analyze_pdfs<F>(pdf_paths: &[PathBuf], mut on_progress: F) -> PdfAnalysisResult
-where
+/// Analyse et agrège un ou plusieurs fichiers PDF dans un `GlobalFontRegistry` (existant ou nouveau),
+/// tout en enrichissant et alimentant le coffre persistant `SubsetVault`.
+pub fn ingest_pdfs_into_registry<F>(
+    registry: &mut GlobalFontRegistry,
+    new_pdf_paths: &[PathBuf],
+    vault: &mut SubsetVault,
+    mut on_progress: F,
+) where
     F: FnMut(usize, usize, &str),
 {
-    let mut merged: HashMap<(String, String), PdfFontInfo> = HashMap::new();
-    let mut errors = Vec::new();
-    let mut total_pages = 0usize;
+    let mut merged: HashMap<(String, String), AggregatedFont> = registry
+        .fonts
+        .drain(..)
+        .map(|f| ((f.family_key.clone(), f.style_key.clone()), f))
+        .collect();
 
-    let total_files = pdf_paths.len().max(1);
+    let total_files = new_pdf_paths.len().max(1);
 
-    for (idx, path) in pdf_paths.iter().enumerate() {
+    for (idx, path) in new_pdf_paths.iter().enumerate() {
         let filename = path
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or("document.pdf");
-        on_progress(idx + 1, total_files, &format!("Analyse de {filename}…"));
+            .unwrap_or("document.pdf")
+            .to_string();
+        on_progress(idx + 1, total_files, &format!("Analyzing {filename}…"));
+
+        if registry.pdf_paths.contains(path) {
+            continue;
+        }
 
         if !path.is_file() {
-            errors.push(format!("Fichier introuvable : {}", path.display()));
+            registry
+                .errors
+                .push(format!("File not found: {}", path.display()));
             continue;
         }
 
         let doc = match Document::load(path) {
             Ok(d) => d,
             Err(err) => {
-                errors.push(format!("Impossible d'ouvrir {filename} : {err}"));
+                registry
+                    .errors
+                    .push(format!("Cannot open {filename}: {err}"));
                 continue;
             }
         };
 
         if doc.is_encrypted() {
-            errors.push(format!("Le PDF {filename} est chiffré/protégé par mot de passe."));
+            registry
+                .errors
+                .push(format!("PDF {filename} is password-protected."));
             continue;
         }
 
+        registry.pdf_paths.push(path.clone());
         let pages = doc.get_pages();
-        total_pages += pages.len();
+        registry.total_pages += pages.len();
 
-        let mut stream_cache: HashMap<ObjectId, (bool, Option<EmbeddedStreamInfo>)> =
-            HashMap::new();
+        let mut stream_cache: HashMap<ObjectId, (bool, Option<InspectedStream>)> = HashMap::new();
 
         for (page_num, page_id) in pages {
             let mut page_fonts = Vec::new();
@@ -300,73 +342,95 @@ where
                     .unwrap_or_else(|| "Unknown".to_string());
 
                 let parsed = parse_pdf_font_name(&raw_name);
-                let (is_embedded, embed_info) =
-                    inspect_font_descriptor(&doc, &font_dict, parsed.has_subset_prefix, &mut stream_cache);
+                let family_key = normalize_key(&parsed.family);
+                let style_key = normalize_style_key(&parsed.style);
+                let reg_key = format!("{family_key}__{style_key}");
 
-                let (is_complete_embedded, glyph_count, extension, stream_obj) = match embed_info {
-                    Some(info) => (
-                        info.is_complete,
-                        info.glyph_count,
-                        info.extension,
-                        Some(info.stream_id),
-                    ),
-                    None => (false, 0, String::new(), None),
-                };
-
-                let is_subset = is_embedded && (parsed.has_subset_prefix || !is_complete_embedded);
-
-                let dedup_key = (
-                    normalize_key(&parsed.family),
-                    normalize_style_key(&parsed.style),
+                let (has_embedded, inspected_opt) = inspect_font_descriptor(
+                    &doc,
+                    &font_dict,
+                    parsed.has_subset_prefix,
+                    &mut stream_cache,
                 );
 
-                if let Some(existing) = merged.get_mut(&dedup_key) {
-                    if !existing.pages.contains(&page_num) {
-                        existing.pages.push(page_num);
+                // Construire le candidat embarqué (et sauvegarder dans le coffre persistant!)
+                let new_candidate = inspected_opt.map(|info| {
+                    let mut cand = EmbeddedFontCandidate {
+                        source_pdf: path.clone(),
+                        source_label: filename.clone(),
+                        stream_obj: Some(info.stream_id),
+                        cached_file: None,
+                        extension: info.extension,
+                        glyph_count: info.glyph_count,
+                        is_complete: info.is_complete,
+                        is_from_vault: false,
+                        coverage: info.coverage,
+                        stream_hash: info.stream_hash,
+                    };
+                    // Garder automatiquement ce flux dans le coffre persistant pour les prochaines sessions !
+                    cand.cached_file = vault.store_candidate(&reg_key, &cand, &info.raw_bytes);
+                    cand
+                });
+
+                let dedup_key = (family_key.clone(), style_key.clone());
+                let entry = merged.entry(dedup_key).or_insert_with(|| AggregatedFont {
+                    family_key: family_key.clone(),
+                    style_key: style_key.clone(),
+                    raw_name: raw_name.clone(),
+                    clean_name: parsed.clean_name.clone(),
+                    family: parsed.family.clone(),
+                    style: parsed.style.clone(),
+                    font_type: font_type.clone(),
+                    source_pdfs: Vec::new(),
+                    pages: Vec::new(),
+                    candidates: Vec::new(),
+                    merged_coverage: UnicodeCoverage::default(),
+                    has_any_embedded_stream: false,
+                    install_status: InstallStatus::Missing,
+                    matched_system_font: None,
+                    catalog_match: None,
+                    downloaded_files: Vec::new(),
+                    selected: false,
+                });
+
+                if !entry.source_pdfs.contains(path) {
+                    entry.source_pdfs.push(path.clone());
+                }
+                if !entry.pages.contains(&page_num) {
+                    entry.pages.push(page_num);
+                }
+                if has_embedded {
+                    entry.has_any_embedded_stream = true;
+                }
+                if let Some(cand) = new_candidate {
+                    if !entry
+                        .candidates
+                        .iter()
+                        .any(|c| c.stream_hash == cand.stream_hash)
+                    {
+                        entry.candidates.push(cand);
                     }
-                    if is_complete_embedded && !existing.is_complete_embedded {
-                        existing.is_complete_embedded = true;
-                        existing.is_subset = false;
-                        existing.is_embedded = true;
-                        existing.embedded_glyph_count = glyph_count;
-                        existing.embedded_stream_obj = stream_obj;
-                        existing.extension = extension;
-                        existing.source_pdf = path.clone();
-                    } else if is_embedded && !existing.is_embedded {
-                        existing.is_embedded = true;
-                        existing.is_subset = is_subset;
-                        existing.extension = extension;
-                    }
-                } else {
-                    merged.insert(
-                        dedup_key,
-                        PdfFontInfo {
-                            raw_name,
-                            clean_name: parsed.clean_name,
-                            family: parsed.family,
-                            style: parsed.style,
-                            font_type,
-                            extension,
-                            is_embedded,
-                            is_subset,
-                            is_complete_embedded,
-                            embedded_glyph_count: glyph_count,
-                            embedded_stream_obj: stream_obj,
-                            source_pdf: path.clone(),
-                            pages: vec![page_num],
-                            install_status: InstallStatus::Missing,
-                            matched_system_font: None,
-                            catalog_match: None,
-                            downloaded_files: Vec::new(),
-                            selected: false,
-                        },
-                    );
                 }
             }
         }
     }
 
-    let mut fonts: Vec<PdfFontInfo> = merged.into_values().collect();
+    // Enrichir chaque police avec les subsets conservés dans le coffre persistant (sessions précédentes)
+    for font in merged.values_mut() {
+        let reg_key = font.registry_key();
+        for vault_cand in vault.load_candidates_for(&reg_key) {
+            if !font
+                .candidates
+                .iter()
+                .any(|c| c.stream_hash == vault_cand.stream_hash)
+            {
+                font.candidates.push(vault_cand);
+            }
+        }
+        font.recompute_merged_coverage();
+    }
+
+    let mut fonts: Vec<AggregatedFont> = merged.into_values().collect();
     fonts.sort_by(|a, b| {
         a.family
             .to_lowercase()
@@ -374,52 +438,145 @@ where
             .then_with(|| a.style.to_lowercase().cmp(&b.style.to_lowercase()))
     });
 
-    PdfAnalysisResult {
-        pdf_paths: pdf_paths.to_vec(),
-        total_pages,
-        fonts,
-        errors,
-    }
+    registry.fonts = fonts;
 }
 
-/// Extrait une police complètement intégrée d'un PDF vers `output_dir`.
-pub fn extract_embedded_font(font_info: &PdfFontInfo, output_dir: &Path) -> FontActionResult {
+/// Charge les octets bruts d'un candidat (depuis son fichier dans le coffre, ou directement depuis le PDF).
+fn load_candidate_bytes(cand: &EmbeddedFontCandidate) -> Option<Vec<u8>> {
+    if let Some(ref cached) = cand.cached_file {
+        if let Ok(bytes) = std::fs::read(cached) {
+            if !bytes.is_empty() {
+                return Some(bytes);
+            }
+        }
+    }
+    let stream_id = cand.stream_obj?;
+    let doc = Document::load(&cand.source_pdf).ok()?;
+    read_stream_bytes(&doc, stream_id)
+}
+
+/// Extrait une police (complète, fusionnée multi-PDF/coffre, ou partielle subset) vers `output_dir`.
+pub fn extract_embedded_font(
+    font_info: &AggregatedFont,
+    requested_mode: Option<ExtractionMode>,
+    output_dir: &Path,
+) -> FontActionResult {
     let display = font_info.display_name();
-    let Some(stream_id) = font_info.embedded_stream_obj else {
+    let Some(mode) = requested_mode.or_else(|| font_info.extraction_mode()) else {
         return FontActionResult {
             font_name: display,
             success: false,
-            message: "Cette police n'est pas intégrée complètement dans le PDF.".to_string(),
+            message: "No extractable embedded TrueType/OpenType stream found in loaded PDFs."
+                .to_string(),
             files: Vec::new(),
         };
     };
 
-    if !font_info.is_complete_embedded {
+    let family_dir = output_dir.join(sanitize_filename(&font_info.family));
+    if let Err(err) = std::fs::create_dir_all(&family_dir) {
         return FontActionResult {
             font_name: display,
             success: false,
-            message: "Uniquement présente en sous-ensemble (non extractible complète).".to_string(),
+            message: format!("Cannot create output directory: {err}"),
             files: Vec::new(),
         };
     }
 
-    let doc = match Document::load(&font_info.source_pdf) {
-        Ok(d) => d,
-        Err(err) => {
-            return FontActionResult {
-                font_name: display,
-                success: false,
-                message: format!("Impossible de rouvrir le PDF source : {err}"),
-                files: Vec::new(),
-            };
-        }
-    };
+    let stem = sanitize_filename(&font_info.clean_name);
 
-    let Some(bytes) = read_stream_bytes(&doc, stream_id) else {
+    // Cas 1 : Un candidat unique est déjà complet
+    if mode == ExtractionMode::Full {
+        if let Some(complete_cand) = font_info.candidates.iter().find(|c| c.is_complete) {
+            if let Some(bytes) = load_candidate_bytes(complete_cand) {
+                if Face::parse(&bytes, 0).is_ok() {
+                    let ext = if bytes.starts_with(b"OTTO") {
+                        "otf"
+                    } else {
+                        complete_cand.extension.as_str()
+                    };
+                    let target = family_dir.join(format!("{stem}.{ext}"));
+                    if let Err(err) = std::fs::write(&target, &bytes) {
+                        return FontActionResult {
+                            font_name: display,
+                            success: false,
+                            message: format!("Write error: {err}"),
+                            files: Vec::new(),
+                        };
+                    }
+                    return FontActionResult {
+                        font_name: display,
+                        success: true,
+                        message: format!(
+                            "Full font extracted ({} glyphs) -> {}",
+                            complete_cand.glyph_count,
+                            target.file_name().and_then(|s| s.to_str()).unwrap_or("font")
+                        ),
+                        files: vec![target],
+                    };
+                }
+            }
+        }
+    }
+
+    // Cas 2 : Fusion TrueType multi-subsets (pour ExtractionMode::Full ou MergedSubset)
+    if matches!(mode, ExtractionMode::Full | ExtractionMode::MergedSubset)
+        && font_info.can_merge_truetype_subsets()
+    {
+        let tt_binaries: Vec<Vec<u8>> = font_info
+            .truetype_candidates()
+            .into_iter()
+            .filter_map(load_candidate_bytes)
+            .collect();
+
+        if tt_binaries.len() >= 2 {
+            if let Ok(merged) = merge_truetype_subsets(&tt_binaries) {
+                let filename = if mode == ExtractionMode::Full {
+                    format!("{stem}.ttf")
+                } else {
+                    format!("{stem}_merged_subset.ttf")
+                };
+                let target = family_dir.join(&filename);
+                if let Err(err) = std::fs::write(&target, &merged.bytes) {
+                    return FontActionResult {
+                        font_name: display,
+                        success: false,
+                        message: format!("Write error: {err}"),
+                        files: Vec::new(),
+                    };
+                }
+                let kind_label = if mode == ExtractionMode::Full {
+                    "Full font reconstructed by merging subsets"
+                } else {
+                    "Partial merged subset"
+                };
+                return FontActionResult {
+                    font_name: display,
+                    success: true,
+                    message: format!(
+                        "{kind_label}: {} glyphs / {} chars ({} sources) -> {filename}",
+                        merged.total_glyphs, merged.total_codepoints, merged.merged_sources
+                    ),
+                    files: vec![target],
+                };
+            }
+        }
+    }
+
+    // Cas 3 : Extraction partielle (ou fallback sur le candidat le plus riche)
+    let Some(best) = font_info.best_single_candidate() else {
         return FontActionResult {
             font_name: display,
             success: false,
-            message: "Impossible de lire le flux binaire de la police intégrée.".to_string(),
+            message: "No valid embedded font candidate found.".to_string(),
+            files: Vec::new(),
+        };
+    };
+
+    let Some(bytes) = load_candidate_bytes(best) else {
+        return FontActionResult {
+            font_name: display,
+            success: false,
+            message: "Unable to read embedded font binary stream.".to_string(),
             files: Vec::new(),
         };
     };
@@ -428,73 +585,86 @@ pub fn extract_embedded_font(font_info: &PdfFontInfo, output_dir: &Path) -> Font
         return FontActionResult {
             font_name: display,
             success: false,
-            message: "Le flux binaire extrait n'est pas une police TrueType/OpenType valide."
-                .to_string(),
+            message: "Embedded binary stream is not a valid TrueType/OpenType font.".to_string(),
             files: Vec::new(),
         };
     }
 
     let ext = if bytes.starts_with(b"OTTO") {
         "otf"
-    } else if !font_info.extension.is_empty() {
-        font_info.extension.as_str()
+    } else if !best.extension.is_empty() {
+        best.extension.as_str()
     } else {
         "ttf"
     };
 
-    let family_dir = output_dir.join(sanitize_filename(&font_info.family));
-    if let Err(err) = std::fs::create_dir_all(&family_dir) {
+    let filename = if best.is_complete {
+        format!("{stem}.{ext}")
+    } else {
+        format!("{stem}_subset.{ext}")
+    };
+    let target = family_dir.join(&filename);
+    if let Err(err) = std::fs::write(&target, &bytes) {
         return FontActionResult {
             font_name: display,
             success: false,
-            message: format!("Impossible de créer le dossier de sortie : {err}"),
+            message: format!("Write error: {err}"),
             files: Vec::new(),
         };
     }
 
-    let file_stem = sanitize_filename(&font_info.clean_name);
-    let target_path = family_dir.join(format!("{file_stem}.{ext}"));
-    if let Err(err) = std::fs::write(&target_path, &bytes) {
-        return FontActionResult {
-            font_name: display,
-            success: false,
-            message: format!("Erreur d'écriture du fichier : {err}"),
-            files: Vec::new(),
-        };
-    }
+    let msg = if best.is_complete {
+        format!("Full font extracted ({} glyphs) -> {filename}", best.glyph_count)
+    } else {
+        format!(
+            "Partial subset: {} glyphs / {} chars ({}% ASCII) -> {filename}",
+            best.glyph_count,
+            best.coverage.total_mapped(),
+            best.coverage.basic_ascii_percent()
+        )
+    };
 
     FontActionResult {
         font_name: display,
         success: true,
-        message: format!(
-            "Police complète extraite du PDF ({})",
-            target_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("font")
-        ),
-        files: vec![target_path],
+        message: msg,
+        files: vec![target],
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lopdf::dictionary;
+    use lopdf::{dictionary, Stream};
 
-    #[test]
-    fn test_analyze_minimal_pdf_with_standard_font() {
+    fn make_pdf_with_font(base_font: &str, ttf_bytes: Option<&[u8]>, out_path: &Path) {
         let mut doc = Document::with_version("1.5");
         let pages_id = doc.new_object_id();
-        let font_id = doc.add_object(dictionary! {
-            "Type" => "Font",
-            "Subtype" => "Type1",
-            "BaseFont" => "Helvetica-Bold",
-        });
+
+        let font_id = if let Some(bytes) = ttf_bytes {
+            let stream = Stream::new(dictionary! { "Length1" => bytes.len() as i64 }, bytes.to_vec());
+            let stream_id = doc.add_object(stream);
+            let desc_id = doc.add_object(dictionary! {
+                "Type" => "FontDescriptor",
+                "FontName" => base_font,
+                "FontFile2" => stream_id,
+            });
+            doc.add_object(dictionary! {
+                "Type" => "Font",
+                "Subtype" => "TrueType",
+                "BaseFont" => base_font,
+                "FontDescriptor" => desc_id,
+            })
+        } else {
+            doc.add_object(dictionary! {
+                "Type" => "Font",
+                "Subtype" => "Type1",
+                "BaseFont" => base_font,
+            })
+        };
+
         let resources_id = doc.add_object(dictionary! {
-            "Font" => dictionary! {
-                "F1" => font_id,
-            },
+            "Font" => dictionary! { "F1" => font_id },
         });
         let page_id = doc.add_object(dictionary! {
             "Type" => "Page",
@@ -502,29 +672,49 @@ mod tests {
             "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
             "Resources" => resources_id,
         });
-        let pages = dictionary! {
-            "Type" => "Pages",
-            "Kids" => vec![page_id.into()],
-            "Count" => 1,
-        };
-        doc.objects.insert(pages_id, Object::Dictionary(pages));
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
         let catalog_id = doc.add_object(dictionary! {
             "Type" => "Catalog",
             "Pages" => pages_id,
         });
         doc.trailer.set("Root", catalog_id);
+        doc.save(out_path).expect("save test pdf");
+    }
 
-        let tmp_pdf = std::env::temp_dir().join("pdf_fonts_detector_test_sample.pdf");
-        doc.save(&tmp_pdf).expect("save sample pdf");
+    #[test]
+    fn test_multi_pdf_aggregation_and_dedup() {
+        let tmp_vault_dir = std::env::temp_dir().join("pdf_fonts_detector_agg_vault");
+        let _ = std::fs::remove_dir_all(&tmp_vault_dir);
+        let mut vault = SubsetVault::load_at(tmp_vault_dir.clone());
 
-        let result = analyze_pdfs(std::slice::from_ref(&tmp_pdf), |_, _, _| {});
-        let _ = std::fs::remove_file(&tmp_pdf);
+        let pdf1 = std::env::temp_dir().join("pdf_fonts_detector_agg_1.pdf");
+        let pdf2 = std::env::temp_dir().join("pdf_fonts_detector_agg_2.pdf");
+        make_pdf_with_font("ABCDEF+Helvetica-Bold", None, &pdf1);
+        make_pdf_with_font("XYZQRS+Helvetica-Bold", None, &pdf2);
 
-        assert_eq!(result.total_pages, 1);
-        assert!(result.errors.is_empty());
-        assert_eq!(result.fonts.len(), 1);
-        assert_eq!(result.fonts[0].family, "Helvetica");
-        assert_eq!(result.fonts[0].style, "Bold");
-        assert!(!result.fonts[0].is_complete_embedded);
+        let mut registry = GlobalFontRegistry::default();
+        ingest_pdfs_into_registry(
+            &mut registry,
+            &[pdf1.clone(), pdf2.clone()],
+            &mut vault,
+            |_, _, _| {},
+        );
+
+        let _ = std::fs::remove_file(&pdf1);
+        let _ = std::fs::remove_file(&pdf2);
+        let _ = std::fs::remove_dir_all(&tmp_vault_dir);
+
+        assert_eq!(registry.pdf_paths.len(), 2);
+        assert_eq!(registry.fonts.len(), 1);
+        assert_eq!(registry.fonts[0].family, "Helvetica");
+        assert_eq!(registry.fonts[0].style, "Bold");
+        assert_eq!(registry.fonts[0].source_pdfs.len(), 2);
     }
 }

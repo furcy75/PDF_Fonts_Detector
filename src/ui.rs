@@ -1,4 +1,10 @@
-//! Interface graphique native multilingue (eframe / egui) pour PDF Fonts Detector.
+//! Interface graphique native multilingue (eframe / egui) pour PDF Fonts Detector v1.3.0.
+//!
+//! Fonctionnalités :
+//! - Registre global multi-PDF (`GlobalFontRegistry`) avec dédoublonnage & ajout incrémental
+//! - Coffre persistant de subsets (`SubsetVault`) conservé entre les sessions
+//! - Extraction complète, fusion TrueType multi-PDF (Fontations) et extraction partielle (`_subset`)
+//! - Bouton de recherche Web systématique à côté des extractions partielles/fusionnées
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -11,8 +17,12 @@ use crate::font_catalog::{build_web_search_url, FontCatalog};
 use crate::font_downloader::download_font;
 use crate::font_installer::install_font_files;
 use crate::i18n::{AppSettings, Language, Strings};
-use crate::models::{FontActionResult, InstallStatus, PdfAnalysisResult, PdfFontInfo, SourceKind};
-use crate::pdf_analyzer::{analyze_pdfs, extract_embedded_font};
+use crate::models::{
+    AggregatedFont, ExtractionMode, FontActionResult, GlobalFontRegistry, InstallStatus,
+    SourceKind,
+};
+use crate::pdf_analyzer::{extract_embedded_font, ingest_pdfs_into_registry};
+use crate::subset_vault::SubsetVault;
 use crate::system_fonts::SystemFontIndex;
 
 // Palette sombre ardoise moderne
@@ -28,6 +38,7 @@ const ACCENT_BLUE_BTN: Color32 = Color32::from_rgb(2, 132, 199);
 const ACCENT_GREEN: Color32 = Color32::from_rgb(52, 211, 153);
 const ACCENT_GREEN_BTN: Color32 = Color32::from_rgb(5, 150, 105);
 const ACCENT_AMBER: Color32 = Color32::from_rgb(251, 191, 36);
+const ACCENT_AMBER_BTN: Color32 = Color32::from_rgb(180, 83, 9);
 const ACCENT_VIOLET: Color32 = Color32::from_rgb(167, 139, 250);
 const ACCENT_VIOLET_BTN: Color32 = Color32::from_rgb(109, 40, 217);
 const ACCENT_ROSE: Color32 = Color32::from_rgb(251, 113, 133);
@@ -40,6 +51,7 @@ enum FilterMode {
     Missing,
     Downloadable,
     Extractable,
+    PartialSubsets,
     NotFound,
     Installed,
 }
@@ -51,6 +63,7 @@ impl FilterMode {
             FilterMode::Missing => s.filter_missing,
             FilterMode::Downloadable => s.filter_downloadable,
             FilterMode::Extractable => s.filter_extractable,
+            FilterMode::PartialSubsets => s.filter_partial,
             FilterMode::NotFound => s.filter_not_found,
             FilterMode::Installed => s.filter_installed,
         }
@@ -60,7 +73,7 @@ impl FilterMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BatchAction {
     DownloadOrExtract,
-    ExtractOnly,
+    ExtractWithMode(ExtractionMode),
     Install,
 }
 
@@ -69,9 +82,10 @@ enum WorkerEvent {
     Log(String),
     SystemScanDone(SystemFontIndex),
     AnalysisDone {
-        result: PdfAnalysisResult,
+        registry: GlobalFontRegistry,
         system_index: SystemFontIndex,
         catalog: FontCatalog,
+        vault: SubsetVault,
     },
     BatchDone {
         results: Vec<FontActionResult>,
@@ -84,7 +98,8 @@ pub struct PdfFontsApp {
     lang: Language,
     system_index: Option<SystemFontIndex>,
     catalog: FontCatalog,
-    analysis: Option<PdfAnalysisResult>,
+    vault: SubsetVault,
+    registry: GlobalFontRegistry,
     download_dir: PathBuf,
 
     search_query: String,
@@ -130,6 +145,7 @@ impl PdfFontsApp {
                 .join("PDF_Fonts_Detector")
         });
 
+        let vault = SubsetVault::load();
         let (tx, rx) = mpsc::channel();
         let s = lang.strings();
 
@@ -137,7 +153,8 @@ impl PdfFontsApp {
             lang,
             system_index: None,
             catalog: FontCatalog::default(),
-            analysis: None,
+            vault,
+            registry: GlobalFontRegistry::default(),
             download_dir,
             search_query: String::new(),
             filter_mode: FilterMode::All,
@@ -165,6 +182,10 @@ impl PdfFontsApp {
         app
     }
 
+    fn has_loaded_pdfs(&self) -> bool {
+        !self.registry.pdf_paths.is_empty()
+    }
+
     fn save_settings(&self) {
         let settings = AppSettings {
             language: Some(self.lang.code().to_string()),
@@ -175,8 +196,8 @@ impl PdfFontsApp {
 
     fn log(&mut self, msg: impl Into<String>) {
         self.logs.push(msg.into());
-        if self.logs.len() > 250 {
-            let drain = self.logs.len() - 250;
+        if self.logs.len() > 300 {
+            let drain = self.logs.len() - 300;
             self.logs.drain(..drain);
         }
     }
@@ -199,7 +220,8 @@ impl PdfFontsApp {
         });
     }
 
-    fn start_pdf_analysis(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
+    /// Ajoute un ou plusieurs PDF au `GlobalFontRegistry` (ou repart de zéro si `append == false`).
+    fn start_pdf_ingestion(&mut self, paths: Vec<PathBuf>, append: bool, ctx: &egui::Context) {
         if self.busy || paths.is_empty() {
             return;
         }
@@ -214,6 +236,14 @@ impl PdfFontsApp {
 
         let existing_index = self.system_index.clone();
         let mut catalog = self.catalog.clone();
+        let mut vault = self.vault.clone();
+        let mut registry = if append {
+            self.registry.clone()
+        } else {
+            GlobalFontRegistry::default()
+        };
+        registry.errors.clear();
+
         let tx = self.tx.clone();
         let ctx_clone = ctx.clone();
 
@@ -235,7 +265,7 @@ impl PdfFontsApp {
                 }
             };
 
-            let mut result = analyze_pdfs(&paths, |cur, total, msg| {
+            ingest_pdfs_into_registry(&mut registry, &paths, &mut vault, |cur, total, msg| {
                 let frac = 0.15 + (cur as f32 / total.max(1) as f32) * 0.40;
                 let _ = tx.send(WorkerEvent::Progress {
                     fraction: frac,
@@ -244,7 +274,7 @@ impl PdfFontsApp {
                 ctx_clone.request_repaint();
             });
 
-            for err in &result.errors {
+            for err in &registry.errors {
                 let _ = tx.send(WorkerEvent::Log(format!("[WARN] {err}")));
             }
 
@@ -255,11 +285,11 @@ impl PdfFontsApp {
             ctx_clone.request_repaint();
 
             let mut missing_indices = Vec::new();
-            for (i, font) in result.fonts.iter_mut().enumerate() {
+            for (i, font) in registry.fonts.iter_mut().enumerate() {
                 let (st, matched) = sys_index.match_pdf_font(font);
                 font.install_status = st;
                 font.matched_system_font = matched;
-                if st != InstallStatus::InstalledExact {
+                if st != InstallStatus::InstalledExact && font.catalog_match.is_none() {
                     missing_indices.push(i);
                 }
             }
@@ -282,26 +312,27 @@ impl PdfFontsApp {
                 let total_missing = missing_indices.len().max(1);
                 for (step, &font_idx) in missing_indices.iter().enumerate() {
                     let frac = 0.72 + ((step + 1) as f32 / total_missing as f32) * 0.26;
-                    let family_name = result.fonts[font_idx].family.clone();
+                    let family_name = registry.fonts[font_idx].family.clone();
                     let _ = tx.send(WorkerEvent::Progress {
                         fraction: frac,
                         message: s.status_searching_online.replace("{name}", &family_name),
                     });
                     ctx_clone.request_repaint();
 
-                    let matched_cat = catalog.lookup(&result.fonts[font_idx]);
-                    result.fonts[font_idx].catalog_match = matched_cat;
+                    let matched_cat = catalog.lookup(&registry.fonts[font_idx]);
+                    registry.fonts[font_idx].catalog_match = matched_cat;
                 }
             }
 
-            for font in &mut result.fonts {
+            for font in &mut registry.fonts {
                 font.selected = font.is_recoverable();
             }
 
             let _ = tx.send(WorkerEvent::AnalysisDone {
-                result,
+                registry,
                 system_index: sys_index,
                 catalog,
+                vault,
             });
             ctx_clone.request_repaint();
         });
@@ -316,13 +347,10 @@ impl PdfFontsApp {
         if self.busy || target_indices.is_empty() {
             return;
         }
-        let Some(analysis) = self.analysis.as_ref() else {
-            return;
-        };
 
-        let items: Vec<(usize, PdfFontInfo)> = target_indices
+        let items: Vec<(usize, AggregatedFont)> = target_indices
             .into_iter()
-            .filter_map(|idx| analysis.fonts.get(idx).cloned().map(|f| (idx, f)))
+            .filter_map(|idx| self.registry.fonts.get(idx).cloned().map(|f| (idx, f)))
             .collect();
         if items.is_empty() {
             return;
@@ -334,7 +362,7 @@ impl PdfFontsApp {
         self.banner_message = None;
         self.status_text = match action {
             BatchAction::DownloadOrExtract => s.status_downloading.to_string(),
-            BatchAction::ExtractOnly => s.status_extracting.to_string(),
+            BatchAction::ExtractWithMode(_) => s.status_extracting.to_string(),
             BatchAction::Install => s.status_installing.to_string(),
         };
 
@@ -359,7 +387,7 @@ impl PdfFontsApp {
                 });
                 ctx_clone.request_repaint();
 
-                let acquire = |f: &PdfFontInfo,
+                let acquire = |f: &AggregatedFont,
                                cache: &mut HashMap<String, Vec<PathBuf>>,
                                allow_extract: bool|
                  -> FontActionResult {
@@ -382,12 +410,12 @@ impl PdfFontsApp {
                         }
                     }
                     if allow_extract && f.can_extract_from_pdf() {
-                        return extract_embedded_font(f, &output_dir);
+                        return extract_embedded_font(f, None, &output_dir);
                     }
                     FontActionResult {
                         font_name: f.display_name(),
                         success: false,
-                        message: "Not available online and not completely embedded in PDF."
+                        message: "Not available online and no extractable stream in loaded PDFs."
                             .to_string(),
                         files: Vec::new(),
                     }
@@ -406,8 +434,8 @@ impl PdfFontsApp {
                         )));
                         results.push(res);
                     }
-                    BatchAction::ExtractOnly => {
-                        let res = extract_embedded_font(&font, &output_dir);
+                    BatchAction::ExtractWithMode(mode) => {
+                        let res = extract_embedded_font(&font, Some(mode), &output_dir);
                         if res.success {
                             updated_files.push((idx, res.files.clone()));
                         }
@@ -493,10 +521,8 @@ impl PdfFontsApp {
                     self.status_text = s.status_ready_count.replace("{n}", &count.to_string());
                     self.log(self.status_text.clone());
 
-                    if let (Some(analysis), Some(sys)) =
-                        (self.analysis.as_mut(), self.system_index.as_ref())
-                    {
-                        for font in &mut analysis.fonts {
+                    if let Some(sys) = self.system_index.as_ref() {
+                        for font in &mut self.registry.fonts {
                             let (st, matched) = sys.match_pdf_font(font);
                             font.install_status = st;
                             font.matched_system_font = matched;
@@ -504,20 +530,22 @@ impl PdfFontsApp {
                     }
                 }
                 WorkerEvent::AnalysisDone {
-                    result,
+                    registry,
                     system_index,
                     catalog,
+                    vault,
                 } => {
-                    let font_count = result.fonts.len();
-                    let page_count = result.total_pages;
-                    let warn_text = if !result.errors.is_empty() {
-                        Some((false, result.errors.join(" • ")))
+                    let font_count = registry.fonts.len();
+                    let page_count = registry.total_pages;
+                    let warn_text = if !registry.errors.is_empty() {
+                        Some((false, registry.errors.join(" • ")))
                     } else {
                         None
                     };
                     self.system_index = Some(system_index);
                     self.catalog = catalog;
-                    self.analysis = Some(result);
+                    self.vault = vault;
+                    self.registry = registry;
                     self.busy = false;
                     self.progress = 1.0;
                     self.status_text = s
@@ -532,13 +560,11 @@ impl PdfFontsApp {
                     updated_files,
                     new_system_index,
                 } => {
-                    if let Some(analysis) = self.analysis.as_mut() {
-                        for (idx, files) in updated_files {
-                            if let Some(font) = analysis.fonts.get_mut(idx) {
-                                for f in files {
-                                    if !font.downloaded_files.contains(&f) {
-                                        font.downloaded_files.push(f);
-                                    }
+                    for (idx, files) in updated_files {
+                        if let Some(font) = self.registry.fonts.get_mut(idx) {
+                            for f in files {
+                                if !font.downloaded_files.contains(&f) {
+                                    font.downloaded_files.push(f);
                                 }
                             }
                         }
@@ -546,10 +572,8 @@ impl PdfFontsApp {
 
                     if let Some(new_idx) = new_system_index {
                         self.system_index = Some(new_idx);
-                        if let (Some(analysis), Some(sys)) =
-                            (self.analysis.as_mut(), self.system_index.as_ref())
-                        {
-                            for font in &mut analysis.fonts {
+                        if let Some(sys) = self.system_index.as_ref() {
+                            for font in &mut self.registry.fonts {
                                 let (st, matched) = sys.match_pdf_font(font);
                                 font.install_status = st;
                                 font.matched_system_font = matched;
@@ -562,7 +586,10 @@ impl PdfFontsApp {
 
                     let ok_cnt = results.iter().filter(|r| r.success).count();
                     let err_cnt = results.len() - ok_cnt;
-                    let summary = if err_cnt == 0 {
+                    // Afficher directement le détail si une seule police a été traitée (ex. avertissement subset)
+                    let summary = if results.len() == 1 {
+                        format!("{}: {}", results[0].font_name, results[0].message)
+                    } else if err_cnt == 0 {
                         s.msg_batch_success.replace("{ok}", &ok_cnt.to_string())
                     } else {
                         s.msg_batch_partial
@@ -578,7 +605,7 @@ impl PdfFontsApp {
         }
     }
 
-    fn matches_filter(&self, font: &PdfFontInfo) -> bool {
+    fn matches_filter(&self, font: &AggregatedFont) -> bool {
         let q = self.search_query.trim().to_lowercase();
         if !q.is_empty() {
             let haystack = format!(
@@ -605,6 +632,14 @@ impl PdfFontsApp {
                     && !font.can_download_online()
                     && font.can_extract_from_pdf()
             }
+            FilterMode::PartialSubsets => {
+                font.install_status != InstallStatus::InstalledExact
+                    && !font.can_download_online()
+                    && matches!(
+                        font.extraction_mode(),
+                        Some(ExtractionMode::Partial | ExtractionMode::MergedSubset)
+                    )
+            }
             FilterMode::NotFound => {
                 font.install_status != InstallStatus::InstalledExact
                     && !font.can_download_online()
@@ -614,7 +649,7 @@ impl PdfFontsApp {
         }
     }
 
-    fn open_pdf_picker(&mut self, ctx: &egui::Context) {
+    fn open_pdf_picker(&mut self, append: bool, ctx: &egui::Context) {
         if self.busy {
             return;
         }
@@ -625,16 +660,14 @@ impl PdfFontsApp {
             .pick_files()
         {
             if !files.is_empty() {
-                self.start_pdf_analysis(files, ctx);
+                self.start_pdf_ingestion(files, append, ctx);
             }
         }
     }
 
     fn selected_recoverable_indices(&self, for_install: bool) -> Vec<usize> {
-        let Some(res) = self.analysis.as_ref() else {
-            return Vec::new();
-        };
-        res.fonts
+        self.registry
+            .fonts
             .iter()
             .enumerate()
             .filter(|(_, f)| {
@@ -654,7 +687,7 @@ impl eframe::App for PdfFontsApp {
         self.process_worker_events();
 
         if let Some(initial) = self.pending_initial_pdfs.take() {
-            self.start_pdf_analysis(initial, ctx);
+            self.start_pdf_ingestion(initial, false, ctx);
         }
 
         // Mode capture d'écran CLI (--screenshot=chemin.png)
@@ -686,7 +719,7 @@ impl eframe::App for PdfFontsApp {
 
         let s = self.lang.strings();
 
-        // Glisser-déposer natif
+        // Glisser-déposer natif : ajoute incrémentalement au registre multi-PDF !
         let dropped_pdfs: Vec<PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -700,11 +733,11 @@ impl eframe::App for PdfFontsApp {
                 .collect()
         });
         if !dropped_pdfs.is_empty() {
-            self.start_pdf_analysis(dropped_pdfs, ctx);
+            self.start_pdf_ingestion(dropped_pdfs, true, ctx);
         }
         let is_hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
 
-        // Barre inférieure (statut, progression, journal)
+        // Barre inférieure (statut, coffre subsets, progression, journal, Sponsor)
         egui::TopBottomPanel::bottom("bottom_status")
             .frame(
                 Frame::new()
@@ -719,6 +752,29 @@ impl eframe::App for PdfFontsApp {
                             .color(TEXT_PRIMARY)
                             .size(12.5),
                     );
+
+                    let vault_count = self.vault.total_stored_subsets();
+                    if vault_count > 0 {
+                        ui.separator();
+                        ui.label(
+                            RichText::new(format!("{}: {vault_count}", s.vault_label))
+                                .color(ACCENT_VIOLET)
+                                .size(12.0),
+                        )
+                        .on_hover_text(format!(
+                            "{}\n{}",
+                            s.tip_vault_sources,
+                            self.vault.root_dir().display()
+                        ));
+                        if ui
+                            .add_enabled(!self.busy, egui::Button::new(s.btn_clear_vault).small())
+                            .clicked()
+                        {
+                            let _ = self.vault.clear_all();
+                            self.log("Subset vault cleared.");
+                        }
+                    }
+
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let sponsor_btn = egui::Button::new(
                             RichText::new(s.btn_sponsor)
@@ -732,14 +788,18 @@ impl eframe::App for PdfFontsApp {
                             let _ = open::that(SPONSOR_URL);
                         }
 
-                        let log_btn_text = if self.show_log { s.btn_hide_log } else { s.btn_log };
+                        let log_btn_text = if self.show_log {
+                            s.btn_hide_log
+                        } else {
+                            s.btn_log
+                        };
                         if ui.button(log_btn_text).clicked() {
                             self.show_log = !self.show_log;
                         }
                         if self.busy {
                             ui.add(
                                 egui::ProgressBar::new(self.progress)
-                                    .desired_width(210.0)
+                                    .desired_width(190.0)
                                     .animate(true),
                             );
                         }
@@ -785,7 +845,7 @@ impl eframe::App for PdfFontsApp {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BG_APP).inner_margin(Margin::same(16)))
             .show(ctx, |ui| {
-                // 1. En-tête + sélecteur de langue (15 langues)
+                // 1. En-tête + sélecteur de langue (15 langues) + ajout multi-PDF
                 let mut language_changed = false;
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
@@ -803,14 +863,30 @@ impl eframe::App for PdfFontsApp {
                     });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let open_label = if self.has_loaded_pdfs() {
+                            s.btn_add_pdf
+                        } else {
+                            s.btn_open_pdf
+                        };
                         let open_btn = egui::Button::new(
-                            RichText::new(s.btn_open_pdf).strong().color(Color32::WHITE),
+                            RichText::new(open_label).strong().color(Color32::WHITE),
                         )
                         .fill(ACCENT_BLUE_BTN)
                         .corner_radius(CornerRadius::same(7))
                         .min_size(Vec2::new(118.0, 32.0));
                         if ui.add_enabled(!self.busy, open_btn).clicked() {
-                            self.open_pdf_picker(ctx);
+                            self.open_pdf_picker(self.has_loaded_pdfs(), ctx);
+                        }
+
+                        if self.has_loaded_pdfs() {
+                            let clear_btn = egui::Button::new(s.btn_clear_session)
+                                .corner_radius(CornerRadius::same(7))
+                                .min_size(Vec2::new(0.0, 32.0));
+                            if ui.add_enabled(!self.busy, clear_btn).clicked() {
+                                self.registry = GlobalFontRegistry::default();
+                                self.banner_message = None;
+                                self.status_text = s.status_ready.to_string();
+                            }
                         }
 
                         let refresh_btn = egui::Button::new(s.btn_refresh_pc)
@@ -820,11 +896,10 @@ impl eframe::App for PdfFontsApp {
                             self.start_system_scan(ctx);
                         }
 
-                        // Sélecteur de langue
                         let prev_lang = self.lang;
                         egui::ComboBox::from_id_salt("language_selector")
                             .selected_text(self.lang.native_name())
-                            .width(142.0)
+                            .width(138.0)
                             .show_ui(ui, |ui| {
                                 for &candidate in Language::ALL {
                                     ui.selectable_value(
@@ -844,7 +919,12 @@ impl eframe::App for PdfFontsApp {
                     self.save_settings();
                     if !self.busy {
                         let new_s = self.lang.strings();
-                        if let Some(sys) = &self.system_index {
+                        if self.has_loaded_pdfs() {
+                            self.status_text = new_s
+                                .status_analysis_done
+                                .replace("{fonts}", &self.registry.fonts.len().to_string())
+                                .replace("{pages}", &self.registry.total_pages.to_string());
+                        } else if let Some(sys) = &self.system_index {
                             self.status_text = new_s
                                 .status_ready_count
                                 .replace("{n}", &sys.fonts.len().to_string());
@@ -857,7 +937,7 @@ impl eframe::App for PdfFontsApp {
 
                 ui.add_space(10.0);
 
-                // 2. Zone de glisser-déposer
+                // 2. Zone de glisser-déposer multi-PDF
                 let drop_fill = if is_hovering_files {
                     BG_DROP_HOVER
                 } else {
@@ -872,32 +952,37 @@ impl eframe::App for PdfFontsApp {
                     .fill(drop_fill)
                     .stroke(drop_stroke)
                     .corner_radius(CornerRadius::same(12))
-                    .inner_margin(Margin::symmetric(18, 14))
+                    .inner_margin(Margin::symmetric(18, 12))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.vertical_centered(|ui| {
-                            let drop_title = match &self.analysis {
-                                Some(res) => {
-                                    let preview: Vec<String> = res
-                                        .pdf_paths
-                                        .iter()
-                                        .take(3)
-                                        .filter_map(|p| {
-                                            p.file_name().and_then(|s| s.to_str()).map(str::to_string)
-                                        })
-                                        .collect();
-                                    let extra = if res.pdf_paths.len() > 3 {
-                                        format!(
-                                            " (+{} {})",
-                                            res.pdf_paths.len() - 3,
-                                            s.drop_more_suffix
-                                        )
-                                    } else {
-                                        String::new()
-                                    };
-                                    format!("{} {}{}", s.drop_loaded_prefix, preview.join(", "), extra)
-                                }
-                                None => s.drop_title_empty.to_string(),
+                            let drop_title = if self.has_loaded_pdfs() {
+                                let preview: Vec<String> = self
+                                    .registry
+                                    .pdf_paths
+                                    .iter()
+                                    .take(3)
+                                    .filter_map(|p| {
+                                        p.file_name().and_then(|n| n.to_str()).map(str::to_string)
+                                    })
+                                    .collect();
+                                let extra = if self.registry.pdf_paths.len() > 3 {
+                                    format!(
+                                        " (+{} {})",
+                                        self.registry.pdf_paths.len() - 3,
+                                        s.drop_more_suffix
+                                    )
+                                } else {
+                                    String::new()
+                                };
+                                format!(
+                                    "{} {}{}",
+                                    s.drop_loaded_prefix,
+                                    preview.join(", "),
+                                    extra
+                                )
+                            } else {
+                                s.drop_title_empty.to_string()
                             };
                             ui.label(
                                 RichText::new(drop_title)
@@ -906,15 +991,16 @@ impl eframe::App for PdfFontsApp {
                                     .color(TEXT_PRIMARY),
                             );
                             ui.add_space(2.0);
-                            let hint = match &self.analysis {
-                                Some(res) => format!(
+                            let hint = if self.has_loaded_pdfs() {
+                                format!(
                                     "{} PDF • {} {} • {}",
-                                    res.pdf_paths.len(),
-                                    res.total_pages,
+                                    self.registry.pdf_paths.len(),
+                                    self.registry.total_pages,
                                     s.col_pages.to_lowercase(),
                                     s.drop_hint_loaded
-                                ),
-                                None => s.drop_hint_empty.to_string(),
+                                )
+                            } else {
+                                s.drop_hint_empty.to_string()
                             };
                             ui.label(RichText::new(hint).size(11.5).color(TEXT_MUTED));
                         });
@@ -922,50 +1008,48 @@ impl eframe::App for PdfFontsApp {
                     .response
                     .interact(egui::Sense::click());
                 if drop_resp.clicked() && !self.busy {
-                    self.open_pdf_picker(ctx);
+                    self.open_pdf_picker(self.has_loaded_pdfs(), ctx);
                 }
 
                 ui.add_space(10.0);
 
-                // 3. Cartes de statistiques
-                let (total, installed, downloadable, extractable, not_found) =
-                    if let Some(res) = &self.analysis {
-                        let tot = res.fonts.len();
-                        let inst = res
-                            .fonts
-                            .iter()
-                            .filter(|f| f.install_status == InstallStatus::InstalledExact)
-                            .count();
-                        let dl = res
-                            .fonts
-                            .iter()
-                            .filter(|f| {
-                                f.install_status != InstallStatus::InstalledExact
-                                    && f.can_download_online()
-                            })
-                            .count();
-                        let ext = res
-                            .fonts
-                            .iter()
-                            .filter(|f| {
-                                f.install_status != InstallStatus::InstalledExact
-                                    && !f.can_download_online()
-                                    && f.can_extract_from_pdf()
-                            })
-                            .count();
-                        let nf = res
-                            .fonts
-                            .iter()
-                            .filter(|f| {
-                                f.install_status != InstallStatus::InstalledExact
-                                    && !f.can_download_online()
-                                    && !f.can_extract_from_pdf()
-                            })
-                            .count();
-                        (tot, inst, dl, ext, nf)
-                    } else {
-                        (0, 0, 0, 0, 0)
-                    };
+                // 3. Cartes de statistiques agrégées
+                let total = self.registry.fonts.len();
+                let installed = self
+                    .registry
+                    .fonts
+                    .iter()
+                    .filter(|f| f.install_status == InstallStatus::InstalledExact)
+                    .count();
+                let downloadable = self
+                    .registry
+                    .fonts
+                    .iter()
+                    .filter(|f| {
+                        f.install_status != InstallStatus::InstalledExact
+                            && f.can_download_online()
+                    })
+                    .count();
+                let extractable = self
+                    .registry
+                    .fonts
+                    .iter()
+                    .filter(|f| {
+                        f.install_status != InstallStatus::InstalledExact
+                            && !f.can_download_online()
+                            && f.can_extract_from_pdf()
+                    })
+                    .count();
+                let not_found = self
+                    .registry
+                    .fonts
+                    .iter()
+                    .filter(|f| {
+                        f.install_status != InstallStatus::InstalledExact
+                            && !f.can_download_online()
+                            && !f.can_extract_from_pdf()
+                    })
+                    .count();
 
                 ui.columns(5, |cols| {
                     stat_card(&mut cols[0], s.stat_total, total, TEXT_PRIMARY);
@@ -1012,7 +1096,7 @@ impl eframe::App for PdfFontsApp {
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.search_query)
                                     .hint_text(s.search_hint)
-                                    .desired_width(260.0),
+                                    .desired_width(250.0),
                             );
 
                             egui::ComboBox::from_id_salt("filter_mode")
@@ -1024,6 +1108,7 @@ impl eframe::App for PdfFontsApp {
                                         FilterMode::Missing,
                                         FilterMode::Downloadable,
                                         FilterMode::Extractable,
+                                        FilterMode::PartialSubsets,
                                         FilterMode::NotFound,
                                         FilterMode::Installed,
                                     ] {
@@ -1039,17 +1124,13 @@ impl eframe::App for PdfFontsApp {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     if ui.button(s.btn_unselect_all).clicked() {
-                                        if let Some(res) = self.analysis.as_mut() {
-                                            for f in &mut res.fonts {
-                                                f.selected = false;
-                                            }
+                                        for f in &mut self.registry.fonts {
+                                            f.selected = false;
                                         }
                                     }
                                     if ui.button(s.btn_select_recoverable).clicked() {
-                                        if let Some(res) = self.analysis.as_mut() {
-                                            for f in &mut res.fonts {
-                                                f.selected = f.is_recoverable();
-                                            }
+                                        for f in &mut self.registry.fonts {
+                                            f.selected = f.is_recoverable();
                                         }
                                     }
                                 },
@@ -1059,11 +1140,12 @@ impl eframe::App for PdfFontsApp {
 
                 ui.add_space(8.0);
 
-                // 5. Tableau des polices
+                // 5. Tableau agrégé multi-PDF
                 let mut pending_single_action: Option<(BatchAction, usize)> = None;
                 let mut pending_web_url: Option<String> = None;
 
                 let table_height = (ui.available_height() - 62.0).max(160.0);
+                let total_loaded_pdfs = self.registry.pdf_paths.len();
 
                 Frame::new()
                     .fill(BG_CARD)
@@ -1075,19 +1157,15 @@ impl eframe::App for PdfFontsApp {
                         ui.set_min_height(table_height);
 
                         let visible_indices: Vec<usize> = self
-                            .analysis
-                            .as_ref()
-                            .map(|res| {
-                                res.fonts
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(_, f)| self.matches_filter(f))
-                                    .map(|(i, _)| i)
-                                    .collect()
-                            })
-                            .unwrap_or_default();
+                            .registry
+                            .fonts
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, f)| self.matches_filter(f))
+                            .map(|(i, _)| i)
+                            .collect();
 
-                        if self.analysis.is_none() {
+                        if !self.has_loaded_pdfs() {
                             ui.centered_and_justified(|ui| {
                                 ui.label(
                                     RichText::new(s.empty_no_pdf)
@@ -1108,12 +1186,26 @@ impl eframe::App for PdfFontsApp {
                                         .striped(true)
                                         .num_columns(7)
                                         .spacing([12.0, 8.0])
-                                        .min_col_width(40.0)
+                                        .min_col_width(36.0)
                                         .show(ui, |ui| {
-                                            ui.label(RichText::new(s.col_sel).strong().color(TEXT_MUTED));
-                                            ui.label(RichText::new(s.col_font).strong().color(TEXT_MUTED));
-                                            ui.label(RichText::new(s.col_type).strong().color(TEXT_MUTED));
-                                            ui.label(RichText::new(s.col_pages).strong().color(TEXT_MUTED));
+                                            ui.label(
+                                                RichText::new(s.col_sel).strong().color(TEXT_MUTED),
+                                            );
+                                            ui.label(
+                                                RichText::new(s.col_font)
+                                                    .strong()
+                                                    .color(TEXT_MUTED),
+                                            );
+                                            ui.label(
+                                                RichText::new(s.col_coverage)
+                                                    .strong()
+                                                    .color(TEXT_MUTED),
+                                            );
+                                            ui.label(
+                                                RichText::new(s.col_pdfs)
+                                                    .strong()
+                                                    .color(TEXT_MUTED),
+                                            );
                                             ui.label(
                                                 RichText::new(s.col_pc_status)
                                                     .strong()
@@ -1132,130 +1224,269 @@ impl eframe::App for PdfFontsApp {
                                             ui.end_row();
 
                                             let busy = self.busy;
-                                            if let Some(res) = self.analysis.as_mut() {
-                                                for idx in visible_indices {
-                                                    let font = &mut res.fonts[idx];
+                                            for idx in visible_indices {
+                                                let font = &mut self.registry.fonts[idx];
+                                                let ext_mode = font.extraction_mode();
+                                                let vault_cnt = font.vault_candidate_count();
+                                                let pdf_cand_cnt = font.pdf_candidate_count();
 
-                                                    ui.checkbox(&mut font.selected, "");
+                                                // 0. Sélection
+                                                ui.checkbox(&mut font.selected, "");
 
-                                                    let display = font.display_name();
-                                                    let mut tip = format!(
-                                                        "{}: {}\n{}: {}\n{}: {}",
-                                                        s.tip_raw_name,
-                                                        font.raw_name,
-                                                        s.tip_family,
-                                                        font.family,
-                                                        s.tip_style,
-                                                        font.style
-                                                    );
-                                                    if let Some(sys) = &font.matched_system_font {
+                                                // 1. Nom de la police + info-bulle complète
+                                                let display = font.display_name();
+                                                let mut tip = format!(
+                                                    "{}: {}\n{}: {}\n{}: {}",
+                                                    s.tip_raw_name,
+                                                    font.raw_name,
+                                                    s.tip_family,
+                                                    font.family,
+                                                    s.tip_style,
+                                                    font.style
+                                                );
+                                                if !font.source_pdfs.is_empty() {
+                                                    let pdf_names: Vec<String> = font
+                                                        .source_pdfs
+                                                        .iter()
+                                                        .filter_map(|p| {
+                                                            p.file_name()
+                                                                .and_then(|n| n.to_str())
+                                                                .map(str::to_string)
+                                                        })
+                                                        .collect();
+                                                    tip.push_str(&format!(
+                                                        "\n{}: {}",
+                                                        s.col_pdfs,
+                                                        pdf_names.join(", ")
+                                                    ));
+                                                }
+                                                if !font.candidates.is_empty() {
+                                                    tip.push_str("\n---");
+                                                    for c in &font.candidates {
                                                         tip.push_str(&format!(
-                                                            "\n{}: {}",
-                                                            s.tip_pc_file,
-                                                            sys.file_path.display()
+                                                            "\n• {} : {} {} ({}% ASCII)",
+                                                            c.source_label,
+                                                            c.glyph_count,
+                                                            s.embed_glyphs,
+                                                            c.coverage.basic_ascii_percent()
                                                         ));
                                                     }
-                                                    if !font.downloaded_files.is_empty() {
-                                                        tip.push_str(&format!(
-                                                            "\n{}: {}",
-                                                            s.tip_downloaded_files,
-                                                            font.downloaded_files.len()
-                                                        ));
-                                                    }
-                                                    ui.label(
-                                                        RichText::new(display)
-                                                            .strong()
-                                                            .color(TEXT_PRIMARY),
-                                                    )
-                                                    .on_hover_text(tip);
+                                                }
+                                                if let Some(sys) = &font.matched_system_font {
+                                                    tip.push_str(&format!(
+                                                        "\n{}: {}",
+                                                        s.tip_pc_file,
+                                                        sys.file_path.display()
+                                                    ));
+                                                }
+                                                if !font.downloaded_files.is_empty() {
+                                                    tip.push_str(&format!(
+                                                        "\n{}: {}",
+                                                        s.tip_downloaded_files,
+                                                        font.downloaded_files.len()
+                                                    ));
+                                                }
+                                                ui.label(
+                                                    RichText::new(display)
+                                                        .strong()
+                                                        .color(TEXT_PRIMARY),
+                                                )
+                                                .on_hover_text(tip);
 
-                                                    let embed_label = if font.is_complete_embedded {
-                                                        format!(
-                                                            "{} • {} ({} {})",
-                                                            font.font_type,
-                                                            s.embed_complete,
-                                                            font.embedded_glyph_count,
-                                                            s.embed_glyphs
-                                                        )
-                                                    } else if font.is_embedded {
-                                                        format!("{} • {}", font.font_type, s.embed_subset)
-                                                    } else {
-                                                        format!(
-                                                            "{} • {}",
-                                                            font.font_type, s.embed_not_embedded
-                                                        )
-                                                    };
-                                                    ui.label(
-                                                        RichText::new(embed_label).color(TEXT_MUTED),
-                                                    );
-
-                                                    ui.label(font.pages_summary());
-
-                                                    let (pc_text, pc_color) = match font.install_status {
-                                                        InstallStatus::InstalledExact => {
-                                                            (s.pc_installed, ACCENT_GREEN)
-                                                        }
-                                                        InstallStatus::InstalledFamily => {
-                                                            (s.pc_family_only, ACCENT_AMBER)
-                                                        }
-                                                        InstallStatus::Missing => {
-                                                            (s.pc_missing, ACCENT_ROSE)
-                                                        }
-                                                    };
-                                                    ui.label(
-                                                        RichText::new(pc_text).strong().color(pc_color),
-                                                    );
-
-                                                    if font.install_status
-                                                        == InstallStatus::InstalledExact
-                                                    {
-                                                        ui.label(
-                                                            RichText::new(s.src_already_on_pc)
-                                                                .color(TEXT_MUTED),
-                                                        );
-                                                    } else if let Some(cat) = &font.catalog_match {
-                                                        let src_txt = match cat.source {
-                                                            SourceKind::GoogleFonts => "Google Fonts",
-                                                            SourceKind::FontSquirrel => {
-                                                                s.src_fontsquirrel
-                                                            }
-                                                            SourceKind::OpenSourceMirror => {
-                                                                s.src_open_source
-                                                            }
-                                                            _ => s.src_free_catalog,
-                                                        };
-                                                        ui.label(
-                                                            RichText::new(src_txt)
-                                                                .strong()
-                                                                .color(ACCENT_BLUE),
-                                                        )
-                                                        .on_hover_text(format!(
-                                                            "{}: {}\n{}",
-                                                            s.tip_family,
-                                                            cat.catalog_family,
-                                                            cat.details
-                                                        ));
-                                                    } else if font.can_extract_from_pdf() {
-                                                        ui.label(
-                                                            RichText::new(s.src_extractable_pdf)
-                                                                .strong()
-                                                                .color(ACCENT_VIOLET),
-                                                        )
-                                                        .on_hover_text(s.tip_extractable_pdf);
-                                                    } else {
-                                                        let reason = if font.is_embedded {
-                                                            s.tip_not_found_subset
+                                                // 2. Couverture réelle & type
+                                                let (cov_text, cov_color) = match ext_mode {
+                                                    Some(ExtractionMode::Full) => {
+                                                        let glyphs = font.effective_glyph_count();
+                                                        let extra = if font
+                                                            .can_merge_truetype_subsets()
+                                                            && !font.has_complete_single_candidate()
+                                                        {
+                                                            format!(
+                                                                " • {} ({} {}) [{}]",
+                                                                s.embed_complete,
+                                                                glyphs,
+                                                                s.embed_glyphs,
+                                                                font.candidates.len()
+                                                            )
                                                         } else {
-                                                            s.tip_not_found_unembedded
+                                                            format!(
+                                                                " • {} ({} {})",
+                                                                s.embed_complete,
+                                                                glyphs,
+                                                                s.embed_glyphs
+                                                            )
                                                         };
-                                                        ui.label(
-                                                            RichText::new(s.src_not_found)
-                                                                .strong()
-                                                                .color(ACCENT_ROSE),
+                                                        (
+                                                            format!("{}{}", font.font_type, extra),
+                                                            TEXT_PRIMARY,
                                                         )
-                                                        .on_hover_text(reason);
                                                     }
+                                                    Some(ExtractionMode::MergedSubset) => {
+                                                        let chars =
+                                                            font.merged_coverage.total_mapped();
+                                                        let pct = font
+                                                            .merged_coverage
+                                                            .basic_ascii_percent();
+                                                        let src_note = if vault_cnt > 0 {
+                                                            format!(
+                                                                "{} PDF + {} cache",
+                                                                pdf_cand_cnt, vault_cnt
+                                                            )
+                                                        } else {
+                                                            format!("{} PDF", font.candidates.len())
+                                                        };
+                                                        (
+                                                            format!(
+                                                                "{} ({} • {}% • {})",
+                                                                s.embed_subset,
+                                                                chars,
+                                                                pct,
+                                                                src_note
+                                                            ),
+                                                            ACCENT_VIOLET,
+                                                        )
+                                                    }
+                                                    Some(ExtractionMode::Partial) => {
+                                                        let glyphs = font.effective_glyph_count();
+                                                        let pct = font
+                                                            .merged_coverage
+                                                            .basic_ascii_percent();
+                                                        (
+                                                            format!(
+                                                                "{} ({} {} • {}%)",
+                                                                s.embed_subset,
+                                                                glyphs,
+                                                                s.embed_glyphs,
+                                                                pct
+                                                            ),
+                                                            ACCENT_AMBER,
+                                                        )
+                                                    }
+                                                    None => {
+                                                        let txt = if font.has_any_embedded_stream {
+                                                            format!(
+                                                                "{} • {}",
+                                                                font.font_type, s.embed_subset
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "{} • {}",
+                                                                font.font_type,
+                                                                s.embed_not_embedded
+                                                            )
+                                                        };
+                                                        (txt, TEXT_MUTED)
+                                                    }
+                                                };
+                                                ui.label(RichText::new(cov_text).color(cov_color));
 
+                                                // 3. Présence multi-PDF ("3/5 PDF" ou pages si 1 seul PDF)
+                                                let presence_txt = if total_loaded_pdfs > 1 {
+                                                    format!(
+                                                        "{}/{} PDF",
+                                                        font.source_pdfs.len(),
+                                                        total_loaded_pdfs
+                                                    )
+                                                } else {
+                                                    font.pages_summary()
+                                                };
+                                                ui.label(
+                                                    RichText::new(presence_txt).color(TEXT_PRIMARY),
+                                                );
+
+                                                // 4. Statut sur le PC
+                                                let (pc_text, pc_color) = match font.install_status {
+                                                    InstallStatus::InstalledExact => {
+                                                        (s.pc_installed, ACCENT_GREEN)
+                                                    }
+                                                    InstallStatus::InstalledFamily => {
+                                                        (s.pc_family_only, ACCENT_AMBER)
+                                                    }
+                                                    InstallStatus::Missing => {
+                                                        (s.pc_missing, ACCENT_ROSE)
+                                                    }
+                                                };
+                                                ui.label(
+                                                    RichText::new(pc_text).strong().color(pc_color),
+                                                );
+
+                                                // 5. Source disponible
+                                                if font.install_status
+                                                    == InstallStatus::InstalledExact
+                                                {
+                                                    ui.label(
+                                                        RichText::new(s.src_already_on_pc)
+                                                            .color(TEXT_MUTED),
+                                                    );
+                                                } else if let Some(cat) = &font.catalog_match {
+                                                    let src_txt = match cat.source {
+                                                        SourceKind::GoogleFonts => "Google Fonts",
+                                                        SourceKind::FontSquirrel => {
+                                                            s.src_fontsquirrel
+                                                        }
+                                                        SourceKind::OpenSourceMirror => {
+                                                            s.src_open_source
+                                                        }
+                                                        _ => s.src_free_catalog,
+                                                    };
+                                                    ui.label(
+                                                        RichText::new(src_txt)
+                                                            .strong()
+                                                            .color(ACCENT_BLUE),
+                                                    )
+                                                    .on_hover_text(format!(
+                                                        "{}: {}\n{}",
+                                                        s.tip_family,
+                                                        cat.catalog_family,
+                                                        cat.details
+                                                    ));
+                                                } else {
+                                                    match ext_mode {
+                                                        Some(ExtractionMode::Full) => {
+                                                            ui.label(
+                                                                RichText::new(s.src_extractable_pdf)
+                                                                    .strong()
+                                                                    .color(ACCENT_VIOLET),
+                                                            )
+                                                            .on_hover_text(s.tip_extractable_pdf);
+                                                        }
+                                                        Some(ExtractionMode::MergedSubset) => {
+                                                            ui.label(
+                                                                RichText::new(s.src_merged_subset)
+                                                                    .strong()
+                                                                    .color(ACCENT_VIOLET),
+                                                            )
+                                                            .on_hover_text(s.tip_merged_info);
+                                                        }
+                                                        Some(ExtractionMode::Partial) => {
+                                                            ui.label(
+                                                                RichText::new(s.src_partial_subset)
+                                                                    .strong()
+                                                                    .color(ACCENT_AMBER),
+                                                            )
+                                                            .on_hover_text(s.tip_partial_warning);
+                                                        }
+                                                        None => {
+                                                            let reason = if font
+                                                                .has_any_embedded_stream
+                                                            {
+                                                                s.tip_not_found_subset
+                                                            } else {
+                                                                s.tip_not_found_unembedded
+                                                            };
+                                                            ui.label(
+                                                                RichText::new(s.src_not_found)
+                                                                    .strong()
+                                                                    .color(ACCENT_ROSE),
+                                                            )
+                                                            .on_hover_text(reason);
+                                                        }
+                                                    }
+                                                }
+
+                                                // 6. Actions multiples par ligne (+ recherche Web systématique sur subsets)
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 6.0;
                                                     if font.install_status
                                                         == InstallStatus::InstalledExact
                                                     {
@@ -1276,6 +1507,23 @@ impl eframe::App for PdfFontsApp {
                                                             pending_single_action =
                                                                 Some((BatchAction::Install, idx));
                                                         }
+                                                        // Si la source était partielle, garder Web… accessible
+                                                        if !font.can_download_online()
+                                                            && matches!(
+                                                                ext_mode,
+                                                                Some(
+                                                                    ExtractionMode::Partial
+                                                                        | ExtractionMode::MergedSubset
+                                                                )
+                                                            )
+                                                            && ui
+                                                                .button(s.btn_web_short)
+                                                                .on_hover_text(s.tip_web_search)
+                                                                .clicked()
+                                                        {
+                                                            pending_web_url =
+                                                                Some(build_web_search_url(font));
+                                                        }
                                                     } else if font.can_download_online() {
                                                         let btn = egui::Button::new(
                                                             RichText::new(s.btn_download)
@@ -1290,31 +1538,120 @@ impl eframe::App for PdfFontsApp {
                                                                 idx,
                                                             ));
                                                         }
-                                                    } else if font.can_extract_from_pdf() {
-                                                        let btn = egui::Button::new(
-                                                            RichText::new(s.btn_extract_pdf)
-                                                                .color(Color32::WHITE)
-                                                                .size(12.0),
-                                                        )
-                                                        .fill(ACCENT_VIOLET_BTN)
-                                                        .corner_radius(CornerRadius::same(6));
-                                                        if ui.add_enabled(!busy, btn).clicked() {
-                                                            pending_single_action = Some((
-                                                                BatchAction::ExtractOnly,
-                                                                idx,
-                                                            ));
+                                                    } else {
+                                                        match ext_mode {
+                                                            Some(ExtractionMode::Full) => {
+                                                                let btn = egui::Button::new(
+                                                                    RichText::new(
+                                                                        s.btn_extract_full,
+                                                                    )
+                                                                    .color(Color32::WHITE)
+                                                                    .size(12.0),
+                                                                )
+                                                                .fill(ACCENT_VIOLET_BTN)
+                                                                .corner_radius(CornerRadius::same(
+                                                                    6,
+                                                                ));
+                                                                if ui
+                                                                    .add_enabled(!busy, btn)
+                                                                    .clicked()
+                                                                {
+                                                                    pending_single_action = Some((
+                                                                        BatchAction::ExtractWithMode(
+                                                                            ExtractionMode::Full,
+                                                                        ),
+                                                                        idx,
+                                                                    ));
+                                                                }
+                                                            }
+                                                            Some(ExtractionMode::MergedSubset) => {
+                                                                let btn = egui::Button::new(
+                                                                    RichText::new(
+                                                                        s.btn_extract_merge,
+                                                                    )
+                                                                    .color(Color32::WHITE)
+                                                                    .size(12.0),
+                                                                )
+                                                                .fill(ACCENT_VIOLET_BTN)
+                                                                .corner_radius(CornerRadius::same(
+                                                                    6,
+                                                                ));
+                                                                if ui
+                                                                    .add_enabled(!busy, btn)
+                                                                    .on_hover_text(
+                                                                        s.tip_merged_info,
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    pending_single_action = Some((
+                                                                        BatchAction::ExtractWithMode(
+                                                                            ExtractionMode::MergedSubset,
+                                                                        ),
+                                                                        idx,
+                                                                    ));
+                                                                }
+                                                                if ui
+                                                                    .button(s.btn_web_short)
+                                                                    .on_hover_text(s.tip_web_search)
+                                                                    .clicked()
+                                                                {
+                                                                    pending_web_url = Some(
+                                                                        build_web_search_url(font),
+                                                                    );
+                                                                }
+                                                            }
+                                                            Some(ExtractionMode::Partial) => {
+                                                                let btn = egui::Button::new(
+                                                                    RichText::new(
+                                                                        s.btn_extract_partial,
+                                                                    )
+                                                                    .color(Color32::WHITE)
+                                                                    .size(12.0),
+                                                                )
+                                                                .fill(ACCENT_AMBER_BTN)
+                                                                .corner_radius(CornerRadius::same(
+                                                                    6,
+                                                                ));
+                                                                if ui
+                                                                    .add_enabled(!busy, btn)
+                                                                    .on_hover_text(
+                                                                        s.tip_partial_warning,
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    pending_single_action = Some((
+                                                                        BatchAction::ExtractWithMode(
+                                                                            ExtractionMode::Partial,
+                                                                        ),
+                                                                        idx,
+                                                                    ));
+                                                                }
+                                                                if ui
+                                                                    .button(s.btn_web_short)
+                                                                    .on_hover_text(s.tip_web_search)
+                                                                    .clicked()
+                                                                {
+                                                                    pending_web_url = Some(
+                                                                        build_web_search_url(font),
+                                                                    );
+                                                                }
+                                                            }
+                                                            None => {
+                                                                if ui
+                                                                    .button(s.btn_search_web)
+                                                                    .on_hover_text(s.tip_web_search)
+                                                                    .clicked()
+                                                                {
+                                                                    pending_web_url = Some(
+                                                                        build_web_search_url(font),
+                                                                    );
+                                                                }
+                                                            }
                                                         }
-                                                    } else if ui
-                                                        .button(s.btn_search_web)
-                                                        .on_hover_text(s.tip_web_search)
-                                                        .clicked()
-                                                    {
-                                                        pending_web_url =
-                                                            Some(build_web_search_url(font));
                                                     }
+                                                });
 
-                                                    ui.end_row();
-                                                }
+                                                ui.end_row();
                                             }
                                         });
                                 });
@@ -1359,7 +1696,7 @@ impl eframe::App for PdfFontsApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    let has_analysis = self.analysis.is_some();
+                                    let has_pdfs = self.has_loaded_pdfs();
 
                                     let install_btn = egui::Button::new(
                                         RichText::new(s.btn_install_selected)
@@ -1370,7 +1707,7 @@ impl eframe::App for PdfFontsApp {
                                     .corner_radius(CornerRadius::same(7))
                                     .min_size(Vec2::new(142.0, 30.0));
                                     if ui
-                                        .add_enabled(!self.busy && has_analysis, install_btn)
+                                        .add_enabled(!self.busy && has_pdfs, install_btn)
                                         .clicked()
                                     {
                                         let indices = self.selected_recoverable_indices(true);
@@ -1395,7 +1732,7 @@ impl eframe::App for PdfFontsApp {
                                     .corner_radius(CornerRadius::same(7))
                                     .min_size(Vec2::new(160.0, 30.0));
                                     if ui
-                                        .add_enabled(!self.busy && has_analysis, dl_btn)
+                                        .add_enabled(!self.busy && has_pdfs, dl_btn)
                                         .clicked()
                                     {
                                         let indices = self.selected_recoverable_indices(false);
@@ -1479,7 +1816,6 @@ fn apply_custom_theme(ctx: &egui::Context) {
     visuals.widgets.active.bg_fill = Color32::from_rgb(30, 41, 59);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
     visuals.selection.bg_fill = Color32::from_rgb(30, 58, 95);
-    // Appliquer sur les deux thèmes afin que le mode clair Windows n'écrase pas le thème sombre ardoise
     ctx.set_visuals_of(egui::Theme::Dark, visuals.clone());
     ctx.set_visuals_of(egui::Theme::Light, visuals);
 }

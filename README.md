@@ -77,7 +77,10 @@ Opening a PDF in a design tool, office suite, or publishing workflow often break
 | **Deep PDF Font Inspection** | Recursively parses pages, inherited `/Resources`, Type0/CID `/DescendantFonts`, and nested Form `/XObject` streams. Strips subset tags (`ABCDEF+Roboto-Bold` → `Roboto Bold`) and resolves PostScript/Microsoft aliases (`ArialMT`, `TimesNewRomanPSMT`, `Calibri,BoldItalic`). |
 | **Accurate Local PC Verification** | Reads internal OpenType/TrueType `name` tables (`ttf-parser`) across **Windows** (`C:\Windows\Fonts`, `%LOCALAPPDATA%\Microsoft\Windows\Fonts`, Registry) and **Linux** (`fc-list`, `/usr/share/fonts`, `/usr/local/share/fonts`, `~/.local/share/fonts`). Distinguishes exact style matches from family-only matches. |
 | **Zero-Config Free Font Downloads** | Automatically queries **Google Fonts** (official `.ttf` ZIP archives + CSS2 fallback), **Font Squirrel**, and curated **open-source mirrors** (Liberation, DejaVu, Cascadia Code/Mono). No API keys required. |
-| **Complete Embedded Font Extraction** | For fonts unavailable in free catalogs, inspects the embedded binary stream (`ttf-parser` glyph count & alphabet coverage) and enables **"Extract from PDF"** whenever a complete, non-subsetted `.ttf`/`.otf` font is embedded. |
+| **Multi-PDF Aggregated Registry** | Drop or incrementally add (`+ Add PDF…`) multiple PDFs into a unified deduplicated view (`GlobalFontRegistry`) tracking how many documents use each font (e.g. `3/5 PDF`) and every embedded stream's Unicode coverage. |
+| **Partial Subset Extraction & TrueType Merging** | Extract any embedded font—even incomplete subsets (`_subset.ttf`) with clear coverage indicators—or automatically **merge complementary TrueType subsets across multiple PDFs** (tables `glyf`, `loca`, `hmtx`, `cmap` including composite glyphs) using Google's **Fontations** (`write-fonts` / `read-fonts`). |
+| **Persistent Subset Vault** | Automatically remembers embedded subsets across sessions in a local vault so future PDFs using the same font can enrich and merge into an even wider glyph set. |
+| **Systematic Web Search** | Always keeps a one-click **`Web…`** search button next to partial/merged subset extractions so you can easily locate the complete official font online. |
 | **One-Click No-Admin Installation** | Installs fonts into the current user session: **Windows** (`%LOCALAPPDATA%\Microsoft\Windows\Fonts` + `HKCU` registry + live `WM_FONTCHANGE` broadcast) and **Linux** (`~/.local/share/fonts/PDF_Fonts_Detector` + `fc-cache -f`). |
 | **15 Languages Built In** | Automatically detects your OS language on startup and allows live switching from the header bar with persistent preferences. |
 
@@ -136,8 +139,11 @@ flowchart LR
 
 ### About Commercial & Subsetted PDF Fonts
 
-- **Commercial / proprietary fonts** (e.g., *Helvetica Neue*, *Futura*, *Gotham*, *Adobe Fonts*) cannot be legally downloaded from free repositories. PDF Fonts Detector clearly marks them as **Not found** and provides a one-click web search button.
-- **Subsets vs. Complete embedded fonts**: Most PDF generators embed only a *subset* of glyphs actually used in the document (identified by a 6-letter `ABCDEF+` tag or incomplete character maps). PDF Fonts Detector verifies glyph coverage via `ttf-parser` and only unlocks **Extract from PDF** when a complete, usable TrueType/OpenType font is embedded.
+- **Commercial / proprietary fonts** (e.g., *Helvetica Neue*, *Futura*, *Gotham*, *Adobe Fonts*) cannot be legally downloaded from free repositories. PDF Fonts Detector clearly marks them and provides a **systematic one-click web search button**—even when a partial embedded subset is extractable.
+- **Full vs. Partial Extraction & Multi-PDF Subset Merging**:
+  - **Full Extraction** (`<FontName>.ttf`): triggered when at least one PDF embeds the complete font, or when merging TrueType subsets across loaded PDFs + your persistent Subset Vault reconstructs the full alphabet.
+  - **Merged Subset** (`<FontName>_merged_subset.ttf`): merges complementary glyphs from multiple PDFs / cached sessions via Google's **Fontations** (`write-fonts` / `read-fonts`), remapping composite glyphs and metrics cleanly.
+  - **Partial Subset** (`<FontName>_subset.ttf`): extracts the single richest subset with a clear glyph/ASCII coverage indicator so you can troubleshoot a specific document immediately while keeping **`Web…`** right next to it.
 
 ---
 

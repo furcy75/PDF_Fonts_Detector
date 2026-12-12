@@ -4,10 +4,12 @@
 mod font_catalog;
 mod font_downloader;
 mod font_installer;
+mod font_merger;
 mod i18n;
 mod models;
 mod normalizer;
 mod pdf_analyzer;
+mod subset_vault;
 mod system_fonts;
 mod ui;
 

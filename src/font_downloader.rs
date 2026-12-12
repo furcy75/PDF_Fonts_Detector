@@ -340,7 +340,9 @@ pub fn download_font(pdf_font: &PdfFontInfo, output_dir: &Path) -> FontActionRes
                     }
                 })
         }
-        SourceKind::PdfEmbeddedComplete | SourceKind::NotFound => {
+        SourceKind::PdfEmbeddedComplete
+        | SourceKind::PdfEmbeddedPartial
+        | SourceKind::NotFound => {
             Err("Police non téléchargeable en ligne.".to_string())
         }
     };
