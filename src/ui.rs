@@ -706,7 +706,9 @@ impl eframe::App for PdfFontsApp {
                 let _ = save_color_image_png(&img, &out_path);
                 self.screenshot_out = None;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            } else if !self.busy && !self.screenshot_requested {
+            } else if self.screenshot_requested {
+                ctx.request_repaint();
+            } else if !self.busy {
                 self.screenshot_wait_frames = self.screenshot_wait_frames.saturating_add(1);
                 ctx.request_repaint();
                 if self.screenshot_wait_frames >= 4 {
@@ -1888,13 +1890,16 @@ impl eframe::App for PdfFontsApp {
     }
 }
 
-/// Cellule alignée à largeur fixe pour un tableau pleine largeur responsive.
+/// Cellule alignée à largeur exacte pour un tableau pleine largeur responsive.
 fn cell(ui: &mut egui::Ui, width: f32, add_contents: impl FnOnce(&mut egui::Ui)) {
-    ui.allocate_ui_with_layout(
-        Vec2::new(width, 24.0),
-        egui::Layout::left_to_right(egui::Align::Center),
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 28.0), egui::Sense::hover());
+    let inner = rect.shrink2(Vec2::new(4.0, 0.0));
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
         |ui| {
-            ui.set_max_width(width - 6.0);
+            ui.set_clip_rect(rect);
             add_contents(ui);
         },
     );
@@ -1956,7 +1961,7 @@ fn language_selector_with_flags(ui: &mut egui::Ui, current: &mut Language) {
         .corner_radius(CornerRadius::same(7))
         .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 7.0;
                 draw_language_flag(ui, *current);
                 ui.label(
@@ -1964,7 +1969,17 @@ fn language_selector_with_flags(ui: &mut egui::Ui, current: &mut Language) {
                         .color(TEXT_PRIMARY)
                         .size(12.5),
                 );
-                ui.label(RichText::new("▾").color(TEXT_MUTED).size(11.0));
+                // Petit chevron vectoriel vers le bas (évite tout glyphe manquant)
+                let (tri_rect, _) = ui.allocate_exact_size(Vec2::new(9.0, 8.0), egui::Sense::hover());
+                ui.painter().add(egui::Shape::convex_polygon(
+                    vec![
+                        Pos2::new(tri_rect.left() + 1.0, tri_rect.top() + 2.0),
+                        Pos2::new(tri_rect.right() - 1.0, tri_rect.top() + 2.0),
+                        Pos2::new(tri_rect.center().x, tri_rect.bottom() - 1.5),
+                    ],
+                    TEXT_MUTED,
+                    Stroke::NONE,
+                ));
             });
         })
         .response
