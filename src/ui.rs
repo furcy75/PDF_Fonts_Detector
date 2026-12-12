@@ -12,6 +12,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, Pos2, Rect, RichText, Stroke, Vec2};
+use egui_extras::{Column, TableBuilder};
 
 use crate::font_catalog::{build_web_search_url, FontCatalog};
 use crate::font_downloader::download_font;
@@ -28,7 +29,6 @@ use crate::system_fonts::SystemFontIndex;
 // Palette sombre ardoise moderne
 const BG_APP: Color32 = Color32::from_rgb(15, 23, 42);
 const BG_CARD: Color32 = Color32::from_rgb(30, 41, 59);
-const BG_ROW_ALT: Color32 = Color32::from_rgb(24, 34, 52);
 const BG_DROP_IDLE: Color32 = Color32::from_rgb(20, 35, 62);
 const BG_DROP_HOVER: Color32 = Color32::from_rgb(23, 47, 94);
 const BG_LOG: Color32 = Color32::from_rgb(11, 18, 32);
@@ -1163,623 +1163,506 @@ impl eframe::App for PdfFontsApp {
                                 ui.label(RichText::new(s.empty_no_match).color(TEXT_MUTED));
                             });
                         } else {
-                            // Calcul dynamique des largeurs pour utiliser 100 % de la largeur de la fenêtre
-                            let inner_w = (ui.available_width() - 14.0).max(860.0);
-                            let col_sel = 34.0;
-                            let col_pdfs = 76.0;
-                            let col_pc = 112.0;
-                            let col_src = 148.0;
-                            let col_act = (inner_w * 0.24).clamp(240.0, 310.0);
-                            let rem = (inner_w - col_sel - col_pdfs - col_pc - col_src - col_act)
-                                .max(300.0);
-                            let col_font = rem * 0.44;
-                            let col_cov = rem * 0.56;
-
-                            // Ligne d'en-tête fixe
-                            Frame::new()
-                                .fill(BG_APP)
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::symmetric(8, 7))
-                                .show(ui, |ui| {
-                                    ui.set_min_width(inner_w);
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 0.0;
-                                        cell(ui, col_sel, |ui| {
-                                            ui.label(
-                                                RichText::new(s.col_sel)
-                                                    .strong()
-                                                    .size(12.0)
-                                                    .color(TEXT_MUTED),
-                                            );
-                                        });
-                                        cell(ui, col_font, |ui| {
-                                            ui.label(
-                                                RichText::new(s.col_font)
-                                                    .strong()
-                                                    .size(12.0)
-                                                    .color(TEXT_MUTED),
-                                            );
-                                        });
-                                        cell(ui, col_cov, |ui| {
-                                            ui.label(
-                                                RichText::new(s.col_coverage)
-                                                    .strong()
-                                                    .size(12.0)
-                                                    .color(TEXT_MUTED),
-                                            );
-                                        });
-                                        cell(ui, col_pdfs, |ui| {
-                                            ui.label(
-                                                RichText::new(s.col_pdfs)
-                                                    .strong()
-                                                    .size(12.0)
-                                                    .color(TEXT_MUTED),
-                                            );
-                                        });
-                                        cell(ui, col_pc, |ui| {
-                                            ui.label(
-                                                RichText::new(s.col_pc_status)
-                                                    .strong()
-                                                    .size(12.0)
-                                                    .color(TEXT_MUTED),
-                                            );
-                                        });
-                                        cell(ui, col_src, |ui| {
-                                            ui.label(
-                                                RichText::new(s.col_source)
-                                                    .strong()
-                                                    .size(12.0)
-                                                    .color(TEXT_MUTED),
-                                            );
-                                        });
-                                        cell(ui, col_act, |ui| {
-                                            ui.label(
-                                                RichText::new(s.col_action)
-                                                    .strong()
-                                                    .size(12.0)
-                                                    .color(TEXT_MUTED),
-                                            );
-                                        });
+                            // Tableau officiel egui_extras pleine largeur responsive + colonne Actions généreuse (260 px)
+                            let busy = self.busy;
+                            TableBuilder::new(ui)
+                                .striped(true)
+                                .resizable(false)
+                                .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                                .min_scrolled_height(0.0)
+                                .max_scroll_height(table_height - 16.0)
+                                .column(Column::exact(36.0))
+                                .column(Column::remainder().at_least(170.0))
+                                .column(Column::remainder().at_least(215.0))
+                                .column(Column::exact(76.0))
+                                .column(Column::exact(112.0))
+                                .column(Column::exact(148.0))
+                                .column(Column::exact(260.0))
+                                .header(26.0, |mut header| {
+                                    header.col(|ui| {
+                                        ui.label(
+                                            RichText::new(s.col_sel)
+                                                .strong()
+                                                .size(12.0)
+                                                .color(TEXT_MUTED),
+                                        );
                                     });
-                                });
-
-                            ui.add_space(4.0);
-
-                            // Lignes défilantes pleine largeur
-                            egui::ScrollArea::vertical()
-                                .max_height(table_height - 46.0)
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    let busy = self.busy;
-                                    for (row_num, idx) in visible_indices.into_iter().enumerate() {
+                                    header.col(|ui| {
+                                        ui.label(
+                                            RichText::new(s.col_font)
+                                                .strong()
+                                                .size(12.0)
+                                                .color(TEXT_MUTED),
+                                        );
+                                    });
+                                    header.col(|ui| {
+                                        ui.label(
+                                            RichText::new(s.col_coverage)
+                                                .strong()
+                                                .size(12.0)
+                                                .color(TEXT_MUTED),
+                                        );
+                                    });
+                                    header.col(|ui| {
+                                        ui.label(
+                                            RichText::new(s.col_pdfs)
+                                                .strong()
+                                                .size(12.0)
+                                                .color(TEXT_MUTED),
+                                        );
+                                    });
+                                    header.col(|ui| {
+                                        ui.label(
+                                            RichText::new(s.col_pc_status)
+                                                .strong()
+                                                .size(12.0)
+                                                .color(TEXT_MUTED),
+                                        );
+                                    });
+                                    header.col(|ui| {
+                                        ui.label(
+                                            RichText::new(s.col_source)
+                                                .strong()
+                                                .size(12.0)
+                                                .color(TEXT_MUTED),
+                                        );
+                                    });
+                                    header.col(|ui| {
+                                        ui.label(
+                                            RichText::new(s.col_action)
+                                                .strong()
+                                                .size(12.0)
+                                                .color(TEXT_MUTED),
+                                        );
+                                    });
+                                })
+                                .body(|body| {
+                                    body.rows(34.0, visible_indices.len(), |mut row| {
+                                        let idx = visible_indices[row.index()];
                                         let font = &mut self.registry.fonts[idx];
                                         let ext_mode = font.extraction_mode();
                                         let vault_cnt = font.vault_candidate_count();
                                         let pdf_cand_cnt = font.pdf_candidate_count();
 
-                                        let row_bg = if row_num % 2 == 1 {
-                                            BG_ROW_ALT
-                                        } else {
-                                            Color32::TRANSPARENT
-                                        };
+                                        // 0. Sélection
+                                        row.col(|ui| {
+                                            ui.checkbox(&mut font.selected, "");
+                                        });
 
-                                        Frame::new()
-                                            .fill(row_bg)
-                                            .corner_radius(CornerRadius::same(5))
-                                            .inner_margin(Margin::symmetric(8, 6))
-                                            .show(ui, |ui| {
-                                                ui.set_min_width(inner_w);
-                                                ui.horizontal(|ui| {
-                                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                        // 1. Police + info-bulle complète
+                                        row.col(|ui| {
+                                            let display = font.display_name();
+                                            let mut tip = format!(
+                                                "{}: {}\n{}: {}\n{}: {}",
+                                                s.tip_raw_name,
+                                                font.raw_name,
+                                                s.tip_family,
+                                                font.family,
+                                                s.tip_style,
+                                                font.style
+                                            );
+                                            if !font.source_pdfs.is_empty() {
+                                                let pdf_names: Vec<String> = font
+                                                    .source_pdfs
+                                                    .iter()
+                                                    .filter_map(|p| {
+                                                        p.file_name()
+                                                            .and_then(|n| n.to_str())
+                                                            .map(str::to_string)
+                                                    })
+                                                    .collect();
+                                                tip.push_str(&format!(
+                                                    "\n{}: {}",
+                                                    s.col_pdfs,
+                                                    pdf_names.join(", ")
+                                                ));
+                                            }
+                                            if !font.candidates.is_empty() {
+                                                tip.push_str("\n---");
+                                                for c in &font.candidates {
+                                                    tip.push_str(&format!(
+                                                        "\n• {} : {} {} ({}% ASCII)",
+                                                        c.source_label,
+                                                        c.glyph_count,
+                                                        s.embed_glyphs,
+                                                        c.coverage.basic_ascii_percent()
+                                                    ));
+                                                }
+                                            }
+                                            if let Some(sys) = &font.matched_system_font {
+                                                tip.push_str(&format!(
+                                                    "\n{}: {}",
+                                                    s.tip_pc_file,
+                                                    sys.file_path.display()
+                                                ));
+                                            }
+                                            if !font.downloaded_files.is_empty() {
+                                                tip.push_str(&format!(
+                                                    "\n{}: {}",
+                                                    s.tip_downloaded_files,
+                                                    font.downloaded_files.len()
+                                                ));
+                                            }
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(display)
+                                                        .strong()
+                                                        .color(TEXT_PRIMARY),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(tip);
+                                        });
 
-                                                    // 0. Sélection
-                                                    cell(ui, col_sel, |ui| {
-                                                        ui.checkbox(&mut font.selected, "");
-                                                    });
-
-                                                    // 1. Police
-                                                    let display = font.display_name();
-                                                    let mut tip = format!(
-                                                        "{}: {}\n{}: {}\n{}: {}",
-                                                        s.tip_raw_name,
-                                                        font.raw_name,
-                                                        s.tip_family,
-                                                        font.family,
-                                                        s.tip_style,
-                                                        font.style
-                                                    );
-                                                    if !font.source_pdfs.is_empty() {
-                                                        let pdf_names: Vec<String> = font
-                                                            .source_pdfs
-                                                            .iter()
-                                                            .filter_map(|p| {
-                                                                p.file_name()
-                                                                    .and_then(|n| n.to_str())
-                                                                    .map(str::to_string)
-                                                            })
-                                                            .collect();
-                                                        tip.push_str(&format!(
-                                                            "\n{}: {}",
-                                                            s.col_pdfs,
-                                                            pdf_names.join(", ")
-                                                        ));
-                                                    }
-                                                    if !font.candidates.is_empty() {
-                                                        tip.push_str("\n---");
-                                                        for c in &font.candidates {
-                                                            tip.push_str(&format!(
-                                                                "\n• {} : {} {} ({}% ASCII)",
-                                                                c.source_label,
-                                                                c.glyph_count,
-                                                                s.embed_glyphs,
-                                                                c.coverage.basic_ascii_percent()
-                                                            ));
-                                                        }
-                                                    }
-                                                    if let Some(sys) = &font.matched_system_font {
-                                                        tip.push_str(&format!(
-                                                            "\n{}: {}",
-                                                            s.tip_pc_file,
-                                                            sys.file_path.display()
-                                                        ));
-                                                    }
-                                                    if !font.downloaded_files.is_empty() {
-                                                        tip.push_str(&format!(
-                                                            "\n{}: {}",
-                                                            s.tip_downloaded_files,
-                                                            font.downloaded_files.len()
-                                                        ));
-                                                    }
-                                                    cell(ui, col_font, |ui| {
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                RichText::new(display)
-                                                                    .strong()
-                                                                    .color(TEXT_PRIMARY),
-                                                            )
-                                                            .truncate(),
-                                                        )
-                                                        .on_hover_text(tip);
-                                                    });
-
-                                                    // 2. Couverture & type
-                                                    let (cov_text, cov_color) = match ext_mode {
-                                                        Some(ExtractionMode::Full) => {
-                                                            let glyphs =
-                                                                font.effective_glyph_count();
-                                                            let extra = if font
-                                                                .can_merge_truetype_subsets()
-                                                                && !font
-                                                                    .has_complete_single_candidate()
-                                                            {
-                                                                format!(
-                                                                    " • {} ({} {}) [{}]",
-                                                                    s.embed_complete,
-                                                                    glyphs,
-                                                                    s.embed_glyphs,
-                                                                    font.candidates.len()
-                                                                )
-                                                            } else {
-                                                                format!(
-                                                                    " • {} ({} {})",
-                                                                    s.embed_complete,
-                                                                    glyphs,
-                                                                    s.embed_glyphs
-                                                                )
-                                                            };
-                                                            (
-                                                                format!(
-                                                                    "{}{}",
-                                                                    font.font_type, extra
-                                                                ),
-                                                                TEXT_PRIMARY,
-                                                            )
-                                                        }
-                                                        Some(ExtractionMode::MergedSubset) => {
-                                                            let chars =
-                                                                font.merged_coverage.total_mapped();
-                                                            let pct = font
-                                                                .merged_coverage
-                                                                .basic_ascii_percent();
-                                                            let src_note = if vault_cnt > 0 {
-                                                                format!(
-                                                                    "{} PDF + {} cache",
-                                                                    pdf_cand_cnt, vault_cnt
-                                                                )
-                                                            } else {
-                                                                format!(
-                                                                    "{} PDF",
-                                                                    font.candidates.len()
-                                                                )
-                                                            };
-                                                            (
-                                                                format!(
-                                                                    "{} ({} • {}% • {})",
-                                                                    s.embed_subset,
-                                                                    chars,
-                                                                    pct,
-                                                                    src_note
-                                                                ),
-                                                                ACCENT_VIOLET,
-                                                            )
-                                                        }
-                                                        Some(ExtractionMode::Partial) => {
-                                                            let glyphs =
-                                                                font.effective_glyph_count();
-                                                            let pct = font
-                                                                .merged_coverage
-                                                                .basic_ascii_percent();
-                                                            (
-                                                                format!(
-                                                                    "{} ({} {} • {}%)",
-                                                                    s.embed_subset,
-                                                                    glyphs,
-                                                                    s.embed_glyphs,
-                                                                    pct
-                                                                ),
-                                                                ACCENT_AMBER,
-                                                            )
-                                                        }
-                                                        None => {
-                                                            let txt =
-                                                                if font.has_any_embedded_stream {
-                                                                    format!(
-                                                                        "{} • {}",
-                                                                        font.font_type,
-                                                                        s.embed_subset
-                                                                    )
-                                                                } else {
-                                                                    format!(
-                                                                        "{} • {}",
-                                                                        font.font_type,
-                                                                        s.embed_not_embedded
-                                                                    )
-                                                                };
-                                                            (txt, TEXT_MUTED)
-                                                        }
-                                                    };
-                                                    cell(ui, col_cov, |ui| {
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                RichText::new(cov_text)
-                                                                    .color(cov_color),
-                                                            )
-                                                            .truncate(),
-                                                        );
-                                                    });
-
-                                                    // 3. PDFs
-                                                    let presence_txt = if total_loaded_pdfs > 1 {
+                                        // 2. Couverture & type
+                                        row.col(|ui| {
+                                            let (cov_text, cov_color) = match ext_mode {
+                                                Some(ExtractionMode::Full) => {
+                                                    let glyphs = font.effective_glyph_count();
+                                                    let extra = if font.can_merge_truetype_subsets()
+                                                        && !font.has_complete_single_candidate()
+                                                    {
                                                         format!(
-                                                            "{}/{} PDF",
-                                                            font.source_pdfs.len(),
-                                                            total_loaded_pdfs
+                                                            " • {} ({} {}) [{}]",
+                                                            s.embed_complete,
+                                                            glyphs,
+                                                            s.embed_glyphs,
+                                                            font.candidates.len()
                                                         )
                                                     } else {
-                                                        font.pages_summary()
+                                                        format!(
+                                                            " • {} ({} {})",
+                                                            s.embed_complete,
+                                                            glyphs,
+                                                            s.embed_glyphs
+                                                        )
                                                     };
-                                                    cell(ui, col_pdfs, |ui| {
-                                                        ui.label(
-                                                            RichText::new(presence_txt)
-                                                                .color(TEXT_PRIMARY),
-                                                        );
-                                                    });
+                                                    (
+                                                        format!("{}{}", font.font_type, extra),
+                                                        TEXT_PRIMARY,
+                                                    )
+                                                }
+                                                Some(ExtractionMode::MergedSubset) => {
+                                                    let chars = font.merged_coverage.total_mapped();
+                                                    let pct =
+                                                        font.merged_coverage.basic_ascii_percent();
+                                                    let src_note = if vault_cnt > 0 {
+                                                        format!(
+                                                            "{} PDF + {} cache",
+                                                            pdf_cand_cnt, vault_cnt
+                                                        )
+                                                    } else {
+                                                        format!("{} PDF", font.candidates.len())
+                                                    };
+                                                    (
+                                                        format!(
+                                                            "{} ({} • {}% • {})",
+                                                            s.embed_subset, chars, pct, src_note
+                                                        ),
+                                                        ACCENT_VIOLET,
+                                                    )
+                                                }
+                                                Some(ExtractionMode::Partial) => {
+                                                    let glyphs = font.effective_glyph_count();
+                                                    let pct =
+                                                        font.merged_coverage.basic_ascii_percent();
+                                                    (
+                                                        format!(
+                                                            "{} ({} {} • {}%)",
+                                                            s.embed_subset,
+                                                            glyphs,
+                                                            s.embed_glyphs,
+                                                            pct
+                                                        ),
+                                                        ACCENT_AMBER,
+                                                    )
+                                                }
+                                                None => {
+                                                    let txt = if font.has_any_embedded_stream {
+                                                        format!(
+                                                            "{} • {}",
+                                                            font.font_type, s.embed_subset
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "{} • {}",
+                                                            font.font_type, s.embed_not_embedded
+                                                        )
+                                                    };
+                                                    (txt, TEXT_MUTED)
+                                                }
+                                            };
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(cov_text).color(cov_color),
+                                                )
+                                                .truncate(),
+                                            );
+                                        });
 
-                                                    // 4. Statut PC
-                                                    let (pc_text, pc_color) =
-                                                        match font.install_status {
-                                                            InstallStatus::InstalledExact => {
-                                                                (s.pc_installed, ACCENT_GREEN)
-                                                            }
-                                                            InstallStatus::InstalledFamily => {
-                                                                (s.pc_family_only, ACCENT_AMBER)
-                                                            }
-                                                            InstallStatus::Missing => {
-                                                                (s.pc_missing, ACCENT_ROSE)
-                                                            }
-                                                        };
-                                                    cell(ui, col_pc, |ui| {
+                                        // 3. PDFs
+                                        row.col(|ui| {
+                                            let presence_txt = if total_loaded_pdfs > 1 {
+                                                format!(
+                                                    "{}/{} PDF",
+                                                    font.source_pdfs.len(),
+                                                    total_loaded_pdfs
+                                                )
+                                            } else {
+                                                font.pages_summary()
+                                            };
+                                            ui.label(
+                                                RichText::new(presence_txt).color(TEXT_PRIMARY),
+                                            );
+                                        });
+
+                                        // 4. Statut PC
+                                        row.col(|ui| {
+                                            let (pc_text, pc_color) = match font.install_status {
+                                                InstallStatus::InstalledExact => {
+                                                    (s.pc_installed, ACCENT_GREEN)
+                                                }
+                                                InstallStatus::InstalledFamily => {
+                                                    (s.pc_family_only, ACCENT_AMBER)
+                                                }
+                                                InstallStatus::Missing => {
+                                                    (s.pc_missing, ACCENT_ROSE)
+                                                }
+                                            };
+                                            ui.label(
+                                                RichText::new(pc_text).strong().color(pc_color),
+                                            );
+                                        });
+
+                                        // 5. Source disponible
+                                        row.col(|ui| {
+                                            if font.install_status == InstallStatus::InstalledExact
+                                            {
+                                                ui.label(
+                                                    RichText::new(s.src_already_on_pc)
+                                                        .color(TEXT_MUTED),
+                                                );
+                                            } else if let Some(cat) = &font.catalog_match {
+                                                let src_txt = match cat.source {
+                                                    SourceKind::GoogleFonts => "Google Fonts",
+                                                    SourceKind::FontSquirrel => s.src_fontsquirrel,
+                                                    SourceKind::OpenSourceMirror => {
+                                                        s.src_open_source
+                                                    }
+                                                    _ => s.src_free_catalog,
+                                                };
+                                                ui.label(
+                                                    RichText::new(src_txt)
+                                                        .strong()
+                                                        .color(ACCENT_BLUE),
+                                                )
+                                                .on_hover_text(format!(
+                                                    "{}: {}\n{}",
+                                                    s.tip_family, cat.catalog_family, cat.details
+                                                ));
+                                            } else {
+                                                match ext_mode {
+                                                    Some(ExtractionMode::Full) => {
                                                         ui.label(
-                                                            RichText::new(pc_text)
+                                                            RichText::new(s.src_extractable_pdf)
                                                                 .strong()
-                                                                .color(pc_color),
-                                                        );
-                                                    });
+                                                                .color(ACCENT_VIOLET),
+                                                        )
+                                                        .on_hover_text(s.tip_extractable_pdf);
+                                                    }
+                                                    Some(ExtractionMode::MergedSubset) => {
+                                                        ui.label(
+                                                            RichText::new(s.src_merged_subset)
+                                                                .strong()
+                                                                .color(ACCENT_VIOLET),
+                                                        )
+                                                        .on_hover_text(s.tip_merged_info);
+                                                    }
+                                                    Some(ExtractionMode::Partial) => {
+                                                        ui.label(
+                                                            RichText::new(s.src_partial_subset)
+                                                                .strong()
+                                                                .color(ACCENT_AMBER),
+                                                        )
+                                                        .on_hover_text(s.tip_partial_warning);
+                                                    }
+                                                    None => {
+                                                        let reason = if font.has_any_embedded_stream
+                                                        {
+                                                            s.tip_not_found_subset
+                                                        } else {
+                                                            s.tip_not_found_unembedded
+                                                        };
+                                                        ui.label(
+                                                            RichText::new(s.src_not_found)
+                                                                .strong()
+                                                                .color(ACCENT_ROSE),
+                                                        )
+                                                        .on_hover_text(reason);
+                                                    }
+                                                }
+                                            }
+                                        });
 
-                                                    // 5. Source disponible
-                                                    cell(ui, col_src, |ui| {
-                                                        if font.install_status
-                                                            == InstallStatus::InstalledExact
-                                                        {
-                                                            ui.label(
-                                                                RichText::new(s.src_already_on_pc)
-                                                                    .color(TEXT_MUTED),
-                                                            );
-                                                        } else if let Some(cat) =
-                                                            &font.catalog_match
-                                                        {
-                                                            let src_txt = match cat.source {
-                                                                SourceKind::GoogleFonts => {
-                                                                    "Google Fonts"
-                                                                }
-                                                                SourceKind::FontSquirrel => {
-                                                                    s.src_fontsquirrel
-                                                                }
-                                                                SourceKind::OpenSourceMirror => {
-                                                                    s.src_open_source
-                                                                }
-                                                                _ => s.src_free_catalog,
-                                                            };
-                                                            ui.label(
-                                                                RichText::new(src_txt)
-                                                                    .strong()
-                                                                    .color(ACCENT_BLUE),
-                                                            )
-                                                            .on_hover_text(format!(
-                                                                "{}: {}\n{}",
-                                                                s.tip_family,
-                                                                cat.catalog_family,
-                                                                cat.details
+                                        // 6. Actions (260 px bien spacieux)
+                                        row.col(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            if font.install_status == InstallStatus::InstalledExact
+                                            {
+                                                ui.label(
+                                                    RichText::new("OK")
+                                                        .strong()
+                                                        .color(ACCENT_GREEN),
+                                                );
+                                            } else if !font.downloaded_files.is_empty() {
+                                                let btn = egui::Button::new(
+                                                    RichText::new(s.btn_install)
+                                                        .color(Color32::WHITE)
+                                                        .size(12.0),
+                                                )
+                                                .fill(ACCENT_GREEN_BTN)
+                                                .corner_radius(CornerRadius::same(6));
+                                                if ui.add_enabled(!busy, btn).clicked() {
+                                                    pending_single_action =
+                                                        Some((BatchAction::Install, idx));
+                                                }
+                                                if !font.can_download_online()
+                                                    && matches!(
+                                                        ext_mode,
+                                                        Some(
+                                                            ExtractionMode::Partial
+                                                                | ExtractionMode::MergedSubset
+                                                        )
+                                                    )
+                                                    && ui
+                                                        .button(s.btn_web_short)
+                                                        .on_hover_text(format!(
+                                                            "{} ({})",
+                                                            s.tip_web_search,
+                                                            font.display_name()
+                                                        ))
+                                                        .clicked()
+                                                {
+                                                    pending_web_url =
+                                                        Some(build_web_search_url(font));
+                                                }
+                                            } else if font.can_download_online() {
+                                                let btn = egui::Button::new(
+                                                    RichText::new(s.btn_download)
+                                                        .color(Color32::WHITE)
+                                                        .size(12.0),
+                                                )
+                                                .fill(ACCENT_BLUE_BTN)
+                                                .corner_radius(CornerRadius::same(6));
+                                                if ui.add_enabled(!busy, btn).clicked() {
+                                                    pending_single_action = Some((
+                                                        BatchAction::DownloadOrExtract,
+                                                        idx,
+                                                    ));
+                                                }
+                                            } else {
+                                                match ext_mode {
+                                                    Some(ExtractionMode::Full) => {
+                                                        let btn = egui::Button::new(
+                                                            RichText::new(s.btn_extract_full)
+                                                                .color(Color32::WHITE)
+                                                                .size(12.0),
+                                                        )
+                                                        .fill(ACCENT_VIOLET_BTN)
+                                                        .corner_radius(CornerRadius::same(6));
+                                                        if ui.add_enabled(!busy, btn).clicked() {
+                                                            pending_single_action = Some((
+                                                                BatchAction::ExtractWithMode(
+                                                                    ExtractionMode::Full,
+                                                                ),
+                                                                idx,
                                                             ));
-                                                        } else {
-                                                            match ext_mode {
-                                                                Some(ExtractionMode::Full) => {
-                                                                    ui.label(
-                                                                        RichText::new(
-                                                                            s.src_extractable_pdf,
-                                                                        )
-                                                                        .strong()
-                                                                        .color(ACCENT_VIOLET),
-                                                                    )
-                                                                    .on_hover_text(
-                                                                        s.tip_extractable_pdf,
-                                                                    );
-                                                                }
-                                                                Some(
-                                                                    ExtractionMode::MergedSubset,
-                                                                ) => {
-                                                                    ui.label(
-                                                                        RichText::new(
-                                                                            s.src_merged_subset,
-                                                                        )
-                                                                        .strong()
-                                                                        .color(ACCENT_VIOLET),
-                                                                    )
-                                                                    .on_hover_text(
-                                                                        s.tip_merged_info,
-                                                                    );
-                                                                }
-                                                                Some(ExtractionMode::Partial) => {
-                                                                    ui.label(
-                                                                        RichText::new(
-                                                                            s.src_partial_subset,
-                                                                        )
-                                                                        .strong()
-                                                                        .color(ACCENT_AMBER),
-                                                                    )
-                                                                    .on_hover_text(
-                                                                        s.tip_partial_warning,
-                                                                    );
-                                                                }
-                                                                None => {
-                                                                    let reason = if font
-                                                                        .has_any_embedded_stream
-                                                                    {
-                                                                        s.tip_not_found_subset
-                                                                    } else {
-                                                                        s.tip_not_found_unembedded
-                                                                    };
-                                                                    ui.label(
-                                                                        RichText::new(
-                                                                            s.src_not_found,
-                                                                        )
-                                                                        .strong()
-                                                                        .color(ACCENT_ROSE),
-                                                                    )
-                                                                    .on_hover_text(reason);
-                                                                }
-                                                            }
                                                         }
-                                                    });
-
-                                                    // 6. Actions (colonne large et confortable)
-                                                    cell(ui, col_act, |ui| {
-                                                        ui.spacing_mut().item_spacing.x = 8.0;
-                                                        if font.install_status
-                                                            == InstallStatus::InstalledExact
+                                                    }
+                                                    Some(ExtractionMode::MergedSubset) => {
+                                                        let btn = egui::Button::new(
+                                                            RichText::new(s.btn_extract_merge)
+                                                                .color(Color32::WHITE)
+                                                                .size(12.0),
+                                                        )
+                                                        .fill(ACCENT_VIOLET_BTN)
+                                                        .corner_radius(CornerRadius::same(6));
+                                                        if ui
+                                                            .add_enabled(!busy, btn)
+                                                            .on_hover_text(s.tip_merged_info)
+                                                            .clicked()
                                                         {
-                                                            ui.label(
-                                                                RichText::new("OK")
-                                                                    .strong()
-                                                                    .color(ACCENT_GREEN),
-                                                            );
-                                                        } else if !font.downloaded_files.is_empty()
-                                                        {
-                                                            let btn = egui::Button::new(
-                                                                RichText::new(s.btn_install)
-                                                                    .color(Color32::WHITE)
-                                                                    .size(12.0),
-                                                            )
-                                                            .fill(ACCENT_GREEN_BTN)
-                                                            .corner_radius(CornerRadius::same(6));
-                                                            if ui.add_enabled(!busy, btn).clicked()
-                                                            {
-                                                                pending_single_action = Some((
-                                                                    BatchAction::Install,
-                                                                    idx,
-                                                                ));
-                                                            }
-                                                            if !font.can_download_online()
-                                                                && matches!(
-                                                                    ext_mode,
-                                                                    Some(
-                                                                        ExtractionMode::Partial
-                                                                            | ExtractionMode::MergedSubset
-                                                                    )
-                                                                )
-                                                                && ui
-                                                                    .button(s.btn_web_short)
-                                                                    .on_hover_text(format!(
-                                                                        "{} ({})",
-                                                                        s.tip_web_search,
-                                                                        font.display_name()
-                                                                    ))
-                                                                    .clicked()
-                                                            {
-                                                                pending_web_url = Some(
-                                                                    build_web_search_url(font),
-                                                                );
-                                                            }
-                                                        } else if font.can_download_online() {
-                                                            let btn = egui::Button::new(
-                                                                RichText::new(s.btn_download)
-                                                                    .color(Color32::WHITE)
-                                                                    .size(12.0),
-                                                            )
-                                                            .fill(ACCENT_BLUE_BTN)
-                                                            .corner_radius(CornerRadius::same(6));
-                                                            if ui.add_enabled(!busy, btn).clicked()
-                                                            {
-                                                                pending_single_action = Some((
-                                                                    BatchAction::DownloadOrExtract,
-                                                                    idx,
-                                                                ));
-                                                            }
-                                                        } else {
-                                                            match ext_mode {
-                                                                Some(ExtractionMode::Full) => {
-                                                                    let btn = egui::Button::new(
-                                                                        RichText::new(
-                                                                            s.btn_extract_full,
-                                                                        )
-                                                                        .color(Color32::WHITE)
-                                                                        .size(12.0),
-                                                                    )
-                                                                    .fill(ACCENT_VIOLET_BTN)
-                                                                    .corner_radius(
-                                                                        CornerRadius::same(6),
-                                                                    );
-                                                                    if ui
-                                                                        .add_enabled(!busy, btn)
-                                                                        .clicked()
-                                                                    {
-                                                                        pending_single_action = Some((
-                                                                            BatchAction::ExtractWithMode(
-                                                                                ExtractionMode::Full,
-                                                                            ),
-                                                                            idx,
-                                                                        ));
-                                                                    }
-                                                                }
-                                                                Some(
+                                                            pending_single_action = Some((
+                                                                BatchAction::ExtractWithMode(
                                                                     ExtractionMode::MergedSubset,
-                                                                ) => {
-                                                                    let btn = egui::Button::new(
-                                                                        RichText::new(
-                                                                            s.btn_extract_merge,
-                                                                        )
-                                                                        .color(Color32::WHITE)
-                                                                        .size(12.0),
-                                                                    )
-                                                                    .fill(ACCENT_VIOLET_BTN)
-                                                                    .corner_radius(
-                                                                        CornerRadius::same(6),
-                                                                    );
-                                                                    if ui
-                                                                        .add_enabled(!busy, btn)
-                                                                        .on_hover_text(
-                                                                            s.tip_merged_info,
-                                                                        )
-                                                                        .clicked()
-                                                                    {
-                                                                        pending_single_action = Some((
-                                                                            BatchAction::ExtractWithMode(
-                                                                                ExtractionMode::MergedSubset,
-                                                                            ),
-                                                                            idx,
-                                                                        ));
-                                                                    }
-                                                                    if ui
-                                                                        .button(s.btn_web_short)
-                                                                        .on_hover_text(format!(
-                                                                            "{} ({})",
-                                                                            s.tip_web_search,
-                                                                            font.display_name()
-                                                                        ))
-                                                                        .clicked()
-                                                                    {
-                                                                        pending_web_url = Some(
-                                                                            build_web_search_url(
-                                                                                font,
-                                                                            ),
-                                                                        );
-                                                                    }
-                                                                }
-                                                                Some(ExtractionMode::Partial) => {
-                                                                    let btn = egui::Button::new(
-                                                                        RichText::new(
-                                                                            s.btn_extract_partial,
-                                                                        )
-                                                                        .color(Color32::WHITE)
-                                                                        .size(12.0),
-                                                                    )
-                                                                    .fill(ACCENT_AMBER_BTN)
-                                                                    .corner_radius(
-                                                                        CornerRadius::same(6),
-                                                                    );
-                                                                    if ui
-                                                                        .add_enabled(!busy, btn)
-                                                                        .on_hover_text(
-                                                                            s.tip_partial_warning,
-                                                                        )
-                                                                        .clicked()
-                                                                    {
-                                                                        pending_single_action = Some((
-                                                                            BatchAction::ExtractWithMode(
-                                                                                ExtractionMode::Partial,
-                                                                            ),
-                                                                            idx,
-                                                                        ));
-                                                                    }
-                                                                    if ui
-                                                                        .button(s.btn_web_short)
-                                                                        .on_hover_text(format!(
-                                                                            "{} ({})",
-                                                                            s.tip_web_search,
-                                                                            font.display_name()
-                                                                        ))
-                                                                        .clicked()
-                                                                    {
-                                                                        pending_web_url = Some(
-                                                                            build_web_search_url(
-                                                                                font,
-                                                                            ),
-                                                                        );
-                                                                    }
-                                                                }
-                                                                None => {
-                                                                    if ui
-                                                                        .button(s.btn_search_web)
-                                                                        .on_hover_text(format!(
-                                                                            "{} ({})",
-                                                                            s.tip_web_search,
-                                                                            font.display_name()
-                                                                        ))
-                                                                        .clicked()
-                                                                    {
-                                                                        pending_web_url = Some(
-                                                                            build_web_search_url(
-                                                                                font,
-                                                                            ),
-                                                                        );
-                                                                    }
-                                                                }
-                                                            }
+                                                                ),
+                                                                idx,
+                                                            ));
                                                         }
-                                                    });
-                                                });
-                                            });
-                                    }
+                                                        if ui
+                                                            .button(s.btn_web_short)
+                                                            .on_hover_text(format!(
+                                                                "{} ({})",
+                                                                s.tip_web_search,
+                                                                font.display_name()
+                                                            ))
+                                                            .clicked()
+                                                        {
+                                                            pending_web_url =
+                                                                Some(build_web_search_url(font));
+                                                        }
+                                                    }
+                                                    Some(ExtractionMode::Partial) => {
+                                                        let btn = egui::Button::new(
+                                                            RichText::new(s.btn_extract_partial)
+                                                                .color(Color32::WHITE)
+                                                                .size(12.0),
+                                                        )
+                                                        .fill(ACCENT_AMBER_BTN)
+                                                        .corner_radius(CornerRadius::same(6));
+                                                        if ui
+                                                            .add_enabled(!busy, btn)
+                                                            .on_hover_text(s.tip_partial_warning)
+                                                            .clicked()
+                                                        {
+                                                            pending_single_action = Some((
+                                                                BatchAction::ExtractWithMode(
+                                                                    ExtractionMode::Partial,
+                                                                ),
+                                                                idx,
+                                                            ));
+                                                        }
+                                                        if ui
+                                                            .button(s.btn_web_short)
+                                                            .on_hover_text(format!(
+                                                                "{} ({})",
+                                                                s.tip_web_search,
+                                                                font.display_name()
+                                                            ))
+                                                            .clicked()
+                                                        {
+                                                            pending_web_url =
+                                                                Some(build_web_search_url(font));
+                                                        }
+                                                    }
+                                                    None => {
+                                                        if ui
+                                                            .button(s.btn_search_web)
+                                                            .on_hover_text(format!(
+                                                                "{} ({})",
+                                                                s.tip_web_search,
+                                                                font.display_name()
+                                                            ))
+                                                            .clicked()
+                                                        {
+                                                            pending_web_url =
+                                                                Some(build_web_search_url(font));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        });
+                                    });
                                 });
                         }
                     });
@@ -1890,21 +1773,6 @@ impl eframe::App for PdfFontsApp {
     }
 }
 
-/// Cellule alignée à largeur exacte pour un tableau pleine largeur responsive.
-fn cell(ui: &mut egui::Ui, width: f32, add_contents: impl FnOnce(&mut egui::Ui)) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 28.0), egui::Sense::hover());
-    let inner = rect.shrink2(Vec2::new(4.0, 0.0));
-    ui.scope_builder(
-        egui::UiBuilder::new()
-            .max_rect(inner)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-        |ui| {
-            ui.set_clip_rect(rect);
-            add_contents(ui);
-        },
-    );
-}
-
 /// Pastille visuelle "PDF +" haute visibilité dans la zone de glisser-déposer.
 fn draw_pdf_drop_badge(ui: &mut egui::Ui, hovered: bool) {
     let size = Vec2::new(44.0, 44.0);
@@ -1961,26 +1829,32 @@ fn language_selector_with_flags(ui: &mut egui::Ui, current: &mut Language) {
         .corner_radius(CornerRadius::same(7))
         .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 7.0;
-                draw_language_flag(ui, *current);
-                ui.label(
-                    RichText::new(current.native_name())
-                        .color(TEXT_PRIMARY)
-                        .size(12.5),
-                );
-                // Petit chevron vectoriel vers le bas (évite tout glyphe manquant)
-                let (tri_rect, _) = ui.allocate_exact_size(Vec2::new(9.0, 8.0), egui::Sense::hover());
-                ui.painter().add(egui::Shape::convex_polygon(
-                    vec![
-                        Pos2::new(tri_rect.left() + 1.0, tri_rect.top() + 2.0),
-                        Pos2::new(tri_rect.right() - 1.0, tri_rect.top() + 2.0),
-                        Pos2::new(tri_rect.center().x, tri_rect.bottom() - 1.5),
-                    ],
-                    TEXT_MUTED,
-                    Stroke::NONE,
-                ));
-            });
+            ui.allocate_ui_with_layout(
+                Vec2::new(142.0, 18.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 7.0;
+                    draw_language_flag(ui, *current);
+                    ui.label(
+                        RichText::new(current.native_name())
+                            .color(TEXT_PRIMARY)
+                            .size(12.5),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (tri_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(9.0, 8.0), egui::Sense::hover());
+                        ui.painter().add(egui::Shape::convex_polygon(
+                            vec![
+                                Pos2::new(tri_rect.left() + 1.0, tri_rect.top() + 2.0),
+                                Pos2::new(tri_rect.right() - 1.0, tri_rect.top() + 2.0),
+                                Pos2::new(tri_rect.center().x, tri_rect.bottom() - 1.5),
+                            ],
+                            TEXT_MUTED,
+                            Stroke::NONE,
+                        ));
+                    });
+                },
+            );
         })
         .response
         .interact(egui::Sense::click());
