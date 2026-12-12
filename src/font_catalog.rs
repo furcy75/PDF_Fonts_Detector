@@ -82,7 +82,7 @@ fn lookup_open_source_mirror(norm_key: &str) -> Option<(&'static str, &'static s
 }
 
 pub fn build_web_search_url(font_info: &PdfFontInfo) -> String {
-    let query = format!("\"{}\" font download", font_info.family);
+    let query = format!("\"{}\" font download", font_info.display_name());
     format!(
         "https://www.google.com/search?q={}",
         urlencoding::encode(&query)
@@ -285,5 +285,14 @@ mod tests {
         assert_eq!(fs.source, SourceKind::FontSquirrel);
 
         assert!(cat.lookup(&dummy_font("ProprietaryFontXYZ999")).is_none());
+
+        // La recherche web doit inclure le style (ex. "Avenir Heavy") et non seulement la famille
+        let mut avenir_heavy = dummy_font("Avenir");
+        avenir_heavy.style = "Heavy".to_string();
+        let url = build_web_search_url(&avenir_heavy);
+        assert!(
+            url.contains("Avenir%20Heavy"),
+            "Expected style in web search URL, got: {url}"
+        );
     }
 }
